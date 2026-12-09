@@ -1,0 +1,7 @@
+node_modules/
+dist/
+*.log
+.DS_Store
+# Local test models (Thorn.stl etc.) stay out of git
+test-data/*
+!test-data/README.md

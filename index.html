@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>deli-slice · orientation analyzer</title>
+  </head>
+  <body>
+    <header>
+      <strong>deli-slice</strong>
+      <label class="file-btn">Open STL / 3MF<input id="file" type="file" accept=".stl,.3mf" hidden /></label>
+      <span id="file-name" class="muted">or drop a file anywhere</span>
+      <span class="spacer"></span>
+      <progress id="progress" max="1" value="0" hidden></progress>
+      <span id="status" class="muted">No model loaded. Everything runs locally in this tab.</span>
+    </header>
+
+    <div id="layout">
+      <aside id="side">
+        <section>
+          <h3>Base</h3>
+          <div class="row">
+            <label><input type="radio" name="base-mode" value="cut" checked /> Base will be cut off</label>
+          </div>
+          <div class="row">
+            <label><input type="radio" name="base-mode" value="keep" /> Keep base</label>
+          </div>
+          <div id="base-detected" class="muted small">—</div>
+          <div class="row">
+            <label for="base-top">Base top (mm)</label>
+            <input id="base-top-num" type="number" step="0.01" />
+          </div>
+          <input id="base-top" type="range" step="0.01" />
+          <button id="base-reset" class="small-btn">Reset to detected</button>
+          <div id="base-contact" class="small"></div>
+        </section>
+
+        <section>
+          <h3>Thresholds</h3>
+          <div class="row"><label for="th-support">Support needed below (°)</label><input id="th-support" type="number" value="20" min="1" max="89" /></div>
+          <div class="row"><label for="th-rough">Rough overhang below (°)</label><input id="th-rough" type="number" value="45" min="1" max="89" /></div>
+          <div class="row"><label for="th-bed">Ignore faces within (mm) of bed</label><input id="th-bed" type="number" value="0.3" step="0.05" min="0" /></div>
+          <div class="row"><label for="thin-max">Thin parts below (mm)</label><input id="thin-max" type="number" value="1.6" step="0.1" min="0.2" /></div>
+          <p class="muted small">Angles are each downward face's slope from horizontal. The thin-part threshold drives Auto ranking.</p>
+        </section>
+
+        <section>
+          <h3>Ranking</h3>
+          <select id="rank-mode">
+            <option value="lex">Support needed, then rough overhang</option>
+            <option value="weighted">Weighted score</option>
+            <option value="auto">Auto: protect detail and thin parts</option>
+          </select>
+          <div id="weights"></div>
+          <div id="geo-status" class="muted small">Part analysis starts when a model loads.</div>
+          <button id="rerun" class="small-btn">Re-run sweep (refine around current top 5)</button>
+        </section>
+
+        <section>
+          <h3>Model directions</h3>
+          <div class="row"><label>Front</label><select id="lbl-front"></select></div>
+          <div class="row"><label>Right</label><select id="lbl-right"></select></div>
+          <div class="row"><label>Possessive</label><input id="lbl-poss" type="text" value="its" style="width: 8em" /></div>
+          <div id="lbl-warn" class="warn small"></div>
+        </section>
+
+        <details id="advanced" class="advanced">
+          <summary>Advanced: manual features</summary>
+        <section>
+          <h3>Detected thin parts</h3>
+          <p class="muted small">Turn a detected part into a feature to track its metrics in the table.</p>
+          <div class="row small"><label for="thin-min">Ignore parts under (mm²)</label><input id="thin-min" type="number" value="2" step="0.5" min="0" /></div>
+          <div id="thin-list"></div>
+          <details class="small">
+            <summary>Segmentation settings</summary>
+            <div class="row"><label for="seg-levels">Thickness levels</label><input id="seg-levels" type="number" value="4" min="2" max="8" /></div>
+            <div class="row"><label for="seg-smooth">Smoothness</label><input id="seg-smooth" type="number" value="3" step="0.5" min="0" /></div>
+            <button id="seg-run" class="small-btn">Re-segment</button>
+          </details>
+        </section>
+
+        <section>
+          <h3>Features</h3>
+          <div id="features"></div>
+          <div class="small">Click tool (Alt/Option-click removes):</div>
+          <div class="tools small">
+            <label><input type="radio" name="tool" value="orbit" checked /> Orbit only</label>
+            <label><input type="radio" name="tool" value="grow" /> Grow from click</label>
+            <label><input type="radio" name="tool" value="segment" /> Pick segment</label>
+            <label><input type="radio" name="tool" value="brush" /> Brush</label>
+          </div>
+          <div id="tool-grow" class="tool-opts small" hidden>
+            <div class="row"><label for="grow-crease">Stop at inner creases over (°)</label><input id="grow-crease" type="number" value="40" min="1" max="180" /></div>
+            <div class="row"><label for="grow-tol">Thickness tolerance vs. seed (%)</label><input id="grow-tol" type="number" value="60" min="0" step="10" /></div>
+            <div class="row"><label for="grow-dist">Max distance (mm, blank = none)</label><input id="grow-dist" type="number" min="0" step="1" /></div>
+          </div>
+          <div id="tool-brush" class="tool-opts small" hidden>
+            <div class="row"><label for="brush-r">Brush radius (mm)</label><input id="brush-r" type="number" value="1.5" step="0.25" min="0.1" /></div>
+            <p class="muted">Orbit is paused while the brush is active.</p>
+          </div>
+          <p class="muted small">Grow and Pick segment act on a click; dragging still orbits. Both need the thickness pass to finish. Grow from a thin face (below the “Thin parts below” value) includes thinner edges; from a thicker face it stays within the tolerance both ways.</p>
+        </section>
+        </details>
+      </aside>
+
+      <main>
+        <div id="viewer-wrap">
+          <div id="viewer"></div>
+          <div id="toolbar">
+            <label><input id="tb-unrotated" type="checkbox" /> Unrotated</label>
+            <label><input id="tb-below" type="checkbox" /> Below view</label>
+            <label id="tb-features-wrap" hidden><input id="tb-features" type="checkbox" checked /> Show features</label>
+            <select id="tb-overlay">
+              <option value="overhang">Color: overhangs</option>
+              <option value="thickness">Color: thickness</option>
+              <option value="segments">Color: segments</option>
+              <option value="importance">Color: importance</option>
+            </select>
+            <button id="tb-reset" class="small-btn">Reset camera</button>
+          </div>
+          <div id="legend"></div>
+        </div>
+        <div id="selected" class="panel"></div>
+        <div id="table-wrap">
+          <div id="table-tools">
+            <label><input id="pareto-only" type="checkbox" /> Pareto front only</label>
+            <button id="compare-btn" class="small-btn" disabled>Compare A / B</button>
+            <span id="table-count" class="muted small"></span>
+          </div>
+          <table id="results"></table>
+        </div>
+      </main>
+    </div>
+
+    <div id="compare" hidden>
+      <div class="compare-head">
+        <strong>Comparison</strong>
+        <span class="spacer"></span>
+        <button id="compare-close" class="small-btn">Close</button>
+      </div>
+      <div class="compare-body">
+        <div class="cmp-col"><div class="cmp-title" id="cmp-a-title"></div><div class="cmp-view" id="cmp-a"></div></div>
+        <div class="cmp-col"><div class="cmp-title" id="cmp-b-title"></div><div class="cmp-view" id="cmp-b"></div></div>
+      </div>
+      <table id="cmp-table"></table>
+    </div>
+
+    <div id="drop-hint" hidden>Drop STL or 3MF</div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
