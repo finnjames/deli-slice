@@ -3,64 +3,95 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
     <title>deli-slice · orientation analyzer</title>
+    <!-- Blue squircle with “DS” in Greek Freak; rendered from the font in src/ui/fonts. -->
+    <link rel="icon" href="favicon.ico" sizes="48x48" />
+    <link rel="icon" href="favicon.png" type="image/png" sizes="64x64" />
+    <link rel="apple-touch-icon" href="apple-touch-icon.png" />
+    <!-- Set the theme before first paint; src/ui/theme.ts takes over once the app loads. -->
+    <script>
+      {
+        let t = null;
+        try { t = localStorage.getItem('deli-slice.theme'); } catch {}
+        document.documentElement.dataset.theme = t === 'light' || t === 'dark' ? t : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+    </script>
   </head>
   <body>
+    <div class="key-band" aria-hidden="true"></div>
     <header>
-      <strong>deli-slice</strong>
-      <label class="file-btn">Open STL / 3MF<input id="file" type="file" accept=".stl,.3mf" hidden /></label>
+      <div class="shield">
+        <!-- The cup's cartouche: scooped upper corners, a top that dips toward the middle, rounded
+             lower corners, and a flat bottom that curves down to a short point near the middle. -->
+        <svg class="shield-shape" viewBox="0 0 250 72" preserveAspectRatio="none" aria-hidden="true">
+          <path d="M1 14A13 13 0 0 0 14 1Q125 13 236 1A13 13 0 0 0 249 14V54Q249 64 239 64H152Q134 64 125 71Q116 64 98 64H11Q1 64 1 54Z" />
+        </svg>
+        <span class="title">Deli Slice</span>
+        <span class="tagline">Runs locally. Nothing is uploaded.</span>
+      </div>
+      <label class="file-btn">Open STL or 3MF<input id="file" type="file" accept=".stl,.3mf" hidden /></label>
       <span id="file-name" class="muted">or drop a file anywhere</span>
       <span class="spacer"></span>
       <progress id="progress" max="1" value="0" hidden></progress>
-      <span id="status" class="muted">No model loaded. Everything runs locally in this tab.</span>
+      <span id="status" class="muted"></span>
+      <button id="theme-switch" class="theme-switch" role="switch" aria-checked="false" aria-label="Dark mode">
+        <span class="icon sun" aria-hidden="true"></span><span class="icon moon" aria-hidden="true"></span><span class="knob"></span>
+      </button>
     </header>
 
     <div id="layout">
-      <aside id="side">
+      <!-- Settings: always shown beside the 3D view, which it pushes over rather than covers, so the
+           click tools in “Advanced” still reach the model. On phones it follows the results. -->
+      <div id="drawer">
+      <aside id="side" aria-label="Settings">
         <section>
           <h3>Base</h3>
-          <div class="row">
-            <label><input type="radio" name="base-mode" value="cut" checked /> Base will be cut off</label>
-          </div>
-          <div class="row">
+          <div class="row base-mode"><span class="lbl">
+            <label><input type="radio" name="base-mode" value="cut" checked /> Cut off base</label>
             <label><input type="radio" name="base-mode" value="keep" /> Keep base</label>
-          </div>
-          <div id="base-detected" class="muted small">—</div>
-          <div class="row">
-            <label for="base-top">Base top (mm)</label>
-            <input id="base-top-num" type="number" step="0.01" />
-          </div>
-          <input id="base-top" type="range" step="0.01" />
-          <button id="base-reset" class="small-btn">Reset to detected</button>
+            <button type="button" class="info" aria-label="About Cut off base and Keep base" data-info="Cut off base ignores the base, as if you’ll remove it in the slicer. Keep base counts it like the rest of the model. Pick the one that matches how you’ll print."></button>
+          </span></div>
+          <div id="base-detected" class="muted small">–</div>
+          <details id="base-adjust" class="small">
+            <summary>Adjust base top</summary>
+            <div class="row">
+              <span class="lbl"><label for="base-top">Base top (mm)</label><button type="button" class="info" aria-label="About Base top" data-info="Where the base ends. Faces below this height count as base. Adjust it if the detected height is wrong."></button></span>
+              <input id="base-top-num" type="number" step="0.01" />
+            </div>
+            <input id="base-top" type="range" step="0.01" />
+            <button id="base-reset" class="small-btn">Reset to detected</button>
+          </details>
           <div id="base-contact" class="small"></div>
         </section>
 
         <section>
-          <h3>Thresholds</h3>
-          <div class="row"><label for="th-support">Support needed below (°)</label><input id="th-support" type="number" value="20" min="1" max="89" /></div>
-          <div class="row"><label for="th-rough">Rough overhang below (°)</label><input id="th-rough" type="number" value="45" min="1" max="89" /></div>
-          <div class="row"><label for="th-bed">Ignore faces within (mm) of bed</label><input id="th-bed" type="number" value="0.3" step="0.05" min="0" /></div>
-          <div class="row"><label for="thin-max">Thin parts below (mm)</label><input id="thin-max" type="number" value="1.6" step="0.1" min="0.2" /></div>
-          <p class="muted small">Angles are each downward face's slope from horizontal. The thin-part threshold drives Auto ranking.</p>
+          <h3>Supports</h3>
+          <div class="row"><span class="lbl"><label for="th-support">Support needed under (deg)</label><button type="button" class="info" aria-label="About Support needed under" data-info="Downward surfaces flatter than this need supports. Match your slicer’s overhang angle."></button></span><input id="th-support" type="number" value="15" min="1" max="89" /></div>
+        </section>
+
+        <section>
+          <h3>Thin parts</h3>
+          <div class="row"><span class="lbl"><label for="thin-max">Thin parts under (mm)</label><button type="button" class="info" aria-label="About Thin parts under" data-info="Parts thinner than this count as thin. Thin parts count more in Automatic because they break and scar easily. 1.6 mm suits 28 to 32 mm miniatures."></button></span><input id="thin-max" type="number" value="1.6" step="0.1" min="0.2" /></div>
         </section>
 
         <section>
           <h3>Ranking</h3>
+          <div class="row">
           <select id="rank-mode">
-            <option value="lex">Support needed, then rough overhang</option>
-            <option value="weighted">Weighted score</option>
-            <option value="auto">Auto: protect detail and thin parts</option>
+            <option value="auto" selected>Automatic</option>
+            <option value="weighted">Manual weights</option>
           </select>
+          <button type="button" class="info" aria-label="About Ranking" data-info="Automatic decides which surfaces matter for you. Manual weights lets you set what matters yourself, including features you mark."></button>
+          </div>
           <div id="weights"></div>
-          <div id="geo-status" class="muted small">Part analysis starts when a model loads.</div>
-          <button id="rerun" class="small-btn">Re-run sweep (refine around current top 5)</button>
+          <div id="geo-status" class="muted small"></div>
         </section>
 
         <section>
           <h3>Model directions</h3>
-          <div class="row"><label>Front</label><select id="lbl-front"></select></div>
-          <div class="row"><label>Right</label><select id="lbl-right"></select></div>
-          <div class="row"><label>Possessive</label><input id="lbl-poss" type="text" value="its" style="width: 8em" /></div>
+          <div class="row"><span class="lbl"><label for="lbl-front">Front</label><button type="button" class="info" aria-label="About Front" data-info="The axis that points out of the model’s front. It only changes the wording in See metrics."></button></span><select id="lbl-front"></select></div>
+          <div class="row"><span class="lbl"><label for="lbl-right">Right</label><button type="button" class="info" aria-label="About Right" data-info="The axis that points to the model’s own right. It only changes the wording in See metrics."></button></span><select id="lbl-right"></select></div>
           <div id="lbl-warn" class="warn small"></div>
         </section>
 
@@ -68,81 +99,64 @@
           <summary>Advanced: manual features</summary>
         <section>
           <h3>Detected thin parts</h3>
-          <p class="muted small">Turn a detected part into a feature to track its metrics in the table.</p>
-          <div class="row small"><label for="thin-min">Ignore parts under (mm²)</label><input id="thin-min" type="number" value="2" step="0.5" min="0" /></div>
+          <p class="muted small">Click “Use as” on a part to make it a feature and track its metrics in the table.</p>
           <div id="thin-list"></div>
-          <details class="small">
-            <summary>Segmentation settings</summary>
-            <div class="row"><label for="seg-levels">Thickness levels</label><input id="seg-levels" type="number" value="4" min="2" max="8" /></div>
-            <div class="row"><label for="seg-smooth">Smoothness</label><input id="seg-smooth" type="number" value="3" step="0.5" min="0" /></div>
-            <button id="seg-run" class="small-btn">Re-segment</button>
-          </details>
         </section>
 
         <section>
           <h3>Features</h3>
           <div id="features"></div>
-          <div class="small">Click tool (Alt/Option-click removes):</div>
+          <button id="add-feature" class="small-btn">+ Add feature</button>
+          <!-- The paint tools: moved into the feature being painted, parked here otherwise. -->
+          <div id="paint-holder" hidden>
+          <div id="paint-tools">
+          <div class="small lbl">Paint with <button type="button" class="info" aria-label="About the paint tools" data-info="Brush paints faces as you drag. Grow from click adds connected faces of similar thickness. Pick segment adds a whole segment. Hold Alt or Option to remove faces."></button></div>
           <div class="tools small">
-            <label><input type="radio" name="tool" value="orbit" checked /> Orbit only</label>
+            <label><input type="radio" name="tool" value="brush" checked /> Brush</label>
             <label><input type="radio" name="tool" value="grow" /> Grow from click</label>
             <label><input type="radio" name="tool" value="segment" /> Pick segment</label>
-            <label><input type="radio" name="tool" value="brush" /> Brush</label>
           </div>
           <div id="tool-grow" class="tool-opts small" hidden>
-            <div class="row"><label for="grow-crease">Stop at inner creases over (°)</label><input id="grow-crease" type="number" value="40" min="1" max="180" /></div>
-            <div class="row"><label for="grow-tol">Thickness tolerance vs. seed (%)</label><input id="grow-tol" type="number" value="60" min="0" step="10" /></div>
-            <div class="row"><label for="grow-dist">Max distance (mm, blank = none)</label><input id="grow-dist" type="number" min="0" step="1" /></div>
+            <div class="row"><span class="lbl"><label for="grow-crease">Stop at concave creases over (deg)</label><button type="button" class="info" aria-label="About Stop at concave creases over" data-info="Growth stops at inward folds sharper than this. Lower it if growth spills into nearby parts."></button></span><input id="grow-crease" type="number" value="40" min="1" max="180" /></div>
+            <div class="row"><span class="lbl"><label for="grow-tol">Thickness tolerance from clicked face (%)</label><button type="button" class="info" aria-label="About Thickness tolerance" data-info="Growth skips faces this much thicker than the one you click. Lower it to stay within one part."></button></span><input id="grow-tol" type="number" value="60" min="0" step="10" /></div>
+            <div class="row"><span class="lbl"><label for="grow-dist">Max distance (mm, blank for none)</label><button type="button" class="info" aria-label="About Max distance" data-info="Growth stops this far from the click. Use it to separate thin parts that touch. Leave it blank for no limit."></button></span><input id="grow-dist" type="number" min="0" step="1" /></div>
           </div>
-          <div id="tool-brush" class="tool-opts small" hidden>
-            <div class="row"><label for="brush-r">Brush radius (mm)</label><input id="brush-r" type="number" value="1.5" step="0.25" min="0.1" /></div>
-            <p class="muted">Orbit is paused while the brush is active.</p>
+          <div id="tool-brush" class="tool-opts small">
+            <div class="row"><span class="lbl"><label for="brush-r">Brush radius (mm)</label><button type="button" class="info" aria-label="About Brush radius" data-info="The size of the brush."></button></span><input id="brush-r" type="number" value="1.5" step="0.25" min="0.1" /></div>
           </div>
-          <p class="muted small">Grow and Pick segment act on a click; dragging still orbits. Both need the thickness pass to finish. Grow from a thin face (below the “Thin parts below” value) includes thinner edges; from a thicker face it stays within the tolerance both ways.</p>
+          </div>
+          </div>
         </section>
         </details>
       </aside>
+      </div>
 
       <main>
         <div id="viewer-wrap">
           <div id="viewer"></div>
           <div id="toolbar">
-            <label><input id="tb-unrotated" type="checkbox" /> Unrotated</label>
-            <label><input id="tb-below" type="checkbox" /> Below view</label>
             <label id="tb-features-wrap" hidden><input id="tb-features" type="checkbox" checked /> Show features</label>
             <select id="tb-overlay">
               <option value="overhang">Color: overhangs</option>
-              <option value="thickness">Color: thickness</option>
-              <option value="segments">Color: segments</option>
-              <option value="importance">Color: importance</option>
+              <option value="segments" hidden>Color: segments</option>
+              <option value="importance" selected>Color: importance</option>
             </select>
             <button id="tb-reset" class="small-btn">Reset camera</button>
           </div>
           <div id="legend"></div>
         </div>
+        <div id="split" role="separator" aria-orientation="horizontal" aria-label="Resize the 3D view" tabindex="0"></div>
         <div id="selected" class="panel"></div>
         <div id="table-wrap">
           <div id="table-tools">
-            <label><input id="pareto-only" type="checkbox" /> Pareto front only</label>
-            <button id="compare-btn" class="small-btn" disabled>Compare A / B</button>
+            <button id="pareto-only" class="small-btn star-toggle" aria-pressed="true">★ only</button>
+            <button id="all-cols" class="small-btn star-toggle" aria-pressed="false">All columns</button>
             <span id="table-count" class="muted small"></span>
           </div>
           <table id="results"></table>
+          <div id="table-more"><button id="see-more" class="small-btn" hidden>See more</button></div>
         </div>
       </main>
-    </div>
-
-    <div id="compare" hidden>
-      <div class="compare-head">
-        <strong>Comparison</strong>
-        <span class="spacer"></span>
-        <button id="compare-close" class="small-btn">Close</button>
-      </div>
-      <div class="compare-body">
-        <div class="cmp-col"><div class="cmp-title" id="cmp-a-title"></div><div class="cmp-view" id="cmp-a"></div></div>
-        <div class="cmp-col"><div class="cmp-title" id="cmp-b-title"></div><div class="cmp-view" id="cmp-b"></div></div>
-      </div>
-      <table id="cmp-table"></table>
     </div>
 
     <div id="drop-hint" hidden>Drop STL or 3MF</div>

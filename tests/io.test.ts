@@ -112,9 +112,9 @@ describe('orientation math', () => {
   });
 
   it('describes the lean in model terms', () => {
-    const d = describeLean(upVector(35, 255), { front: '-X', right: '+Y', possessive: 'its' });
+    const d = describeLean(upVector(35, 255), { front: '-X', right: '+Y' });
     expect(d.axes).toBe('34° toward +Y, 10° toward +X');
     expect(d.words).toBe('34° toward its right, slightly back');
-    expect(describeLean(upVector(0, 0), { front: '-X', right: '+Y', possessive: 'its' }).words).toBe('upright');
+    expect(describeLean(upVector(0, 0), { front: '-X', right: '+Y' }).words).toBe('upright');
   });
 });

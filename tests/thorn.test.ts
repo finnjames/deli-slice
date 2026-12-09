@@ -38,7 +38,7 @@ describe.skipIf(!have)('Thorn.stl', () => {
 
   for (const top of [2.0, 2.1]) {
     it(`matches the reference table within 5% (figure = centroid z > ${top})`, () => {
-      const p = prepare(m.fd, m.im.vertices, m.im.indices, new Uint8Array(m.fd.count), [], { ...DEFAULT_SETTINGS, baseTop: top });
+      const p = prepare(m.fd, m.im.vertices, m.im.indices, new Uint8Array(m.fd.count), [], { ...DEFAULT_SETTINGS, supportDeg: 20, baseTop: top });
       for (const [t, a, s, r] of EXPECTED) {
         const res = evaluate(p, t, a);
         expect(Math.abs(res.support - s) / s).toBeLessThan(0.05);
@@ -121,12 +121,25 @@ describe.skipIf(!have)('Thorn.stl auto ranking', () => {
     const base = baseMask(fd, 2.13);
     const imp = computeImportance(fd, adj, t, detectThinParts(fd, adj, t, base), base);
     const p = prepare(fd, im.vertices, im.indices, new Uint8Array(fd.count), [], { ...DEFAULT_SETTINGS, baseTop: 2.13 }, 61, { weight: imp.weight, parts: imp.parts });
-    const w = { ...DEFAULT_WEIGHTS, mode: 'auto' as const };
+    // Without the footprint penalty: within 15° of the hand-picked 35° / 255° orientation
+    // ("34° toward its right, slightly back").
+    const w = { ...DEFAULT_WEIGHTS, mode: 'auto' as const, autoFootprint: 0 };
     const best = rank(sweep(p, { ...DEFAULT_SWEEP, weights: w }), w)[0];
-    // Within 15° of the hand-picked 35° / 255° orientation ("34° toward its right, slightly back").
     const ref = upVector(35, 255);
     const ang = (Math.acos(Math.min(1, best.u[0] * ref[0] + best.u[1] * ref[1] + best.u[2] * ref[2])) * 180) / Math.PI;
     expect(ang).toBeLessThan(15);
     expect(best.auto!.partElev[0]).toBeGreaterThan(25); // the sword (largest tracked part) stays steep
+    expect(best.footprint).toBeLessThan(10); // a tilted thin base stands on a sliver
+
+    // With the default footprint penalty (10 mm² at a 0.5 mm trim), the winner tilts less, still
+    // toward the same side, and keeps the sword steep.
+    const wf = { ...DEFAULT_WEIGHTS, mode: 'auto' as const };
+    const bestF = rank(sweep(p, { ...DEFAULT_SWEEP, weights: wf }), wf)[0];
+    // The penalty is linear, so the winner can sit a hair under the minimum.
+    expect(bestF.footprint).toBeGreaterThan(0.95 * DEFAULT_WEIGHTS.footprintMin);
+    expect(bestF.footprint).toBeGreaterThan(best.footprint);
+    expect(bestF.tilt).toBeGreaterThan(5);
+    expect(Math.abs(((bestF.az - best.az + 540) % 360) - 180)).toBeLessThan(30);
+    expect(bestF.auto!.partElev[0]).toBeGreaterThan(25);
   });
 });

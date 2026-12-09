@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { box, soup } from './helpers';
 import { computeFaceData, indexMesh, signedVolume, bbox } from '../src/core/mesh';
-import { prepare, evaluate, DEFAULT_SETTINGS, classifyFaces, paretoFront, rank, DEFAULT_WEIGHTS, sweep, type Settings } from '../src/core/analysis';
+import { prepare, evaluate, DEFAULT_SETTINGS, classifyFaces, paretoFront, rank, DEFAULT_WEIGHTS, sweep, type Settings, type OrientationResult } from '../src/core/analysis';
 import { detectBase, bedContact } from '../src/core/base';
 import { featureAxes, selectBox } from '../src/core/features';
 import { upVector } from '../src/core/orient';
@@ -143,9 +143,31 @@ describe('box selection', () => {
 
 describe('ranking and sweep', () => {
   it('Pareto front excludes dominated rows', () => {
-    const mk = (s: number, r: number) => ({ tilt: 0, az: 0, u: [0, 0, 1] as [number, number, number], support: s, rough: r, height: 1, features: [], refined: false, auto: null });
-    const front = paretoFront([mk(1, 5), mk(2, 2), mk(3, 3), mk(1, 6)]);
+    const mk = (s: number, r: number) => ({ tilt: 0, az: 0, u: [0, 0, 1] as [number, number, number], support: s, rough: r, height: 1, footprint: 0, features: [], refined: false, auto: null });
+    const front = paretoFront([mk(1, 5), mk(2, 2), mk(3, 3), mk(1, 6)], { ...DEFAULT_WEIGHTS, mode: 'weighted' });
     expect(front).toEqual([true, true, false, false]);
+  });
+
+  it('Auto Pareto front ignores footprint above the minimum', () => {
+    const mk = (sup: number, fp: number) => ({ tilt: 0, az: 0, u: [0, 0, 1] as [number, number, number], support: 0, rough: 0, height: 1, footprint: fp, features: [], refined: false, auto: { support: sup, rough: 1, stair: 0, thinFlat: 0.5, partElev: [] } });
+    // Footprints 12 and 30 are both over the minimum of 10, so neither beats the other.
+    // Footprint 5 is short of it: dominated at equal support, a real trade-off at lower support.
+    const front = paretoFront([mk(2, 12), mk(2, 30), mk(2, 5), mk(1, 5), mk(3, 30)], { ...DEFAULT_WEIGHTS, mode: 'auto', footprintMin: 10 }, 0);
+    expect(front).toEqual([true, true, false, true, false]);
+  });
+
+  it('Auto Pareto front treats near-ties as ties and always keeps the top-scoring row', () => {
+    const mk = (sup: number, rough: number) => ({ tilt: 0, az: 0, u: [0, 0, 1] as [number, number, number], support: 0, rough: 0, height: 1, footprint: 20, features: [], refined: false, auto: { support: sup, rough, stair: 0, thinFlat: 0.5, partElev: [] } });
+    // Spread is 100 on both metrics, so a 5% tie step is 5. Row 1 beats row 0 on support by only 1
+    // and loses on rough by 3: a near-tie on both, so row 0 (better score) covers it. Row 2 is a
+    // real trade-off. Row 3 is dominated outright.
+    const rows: OrientationResult[] = [mk(10, 0), mk(9, 3), mk(0, 50), mk(100, 100)];
+    const w = { ...DEFAULT_WEIGHTS, mode: 'auto' as const };
+    expect(paretoFront(rows, w, 0)).toEqual([true, true, true, false]);
+    const front = paretoFront(rows, w);
+    expect(front).toEqual([true, false, true, false]);
+    const best = rank(rows, w)[0];
+    expect(front[rows.indexOf(best)]).toBe(true);
   });
 
   it('sweep returns coarse grid plus refinement, best first under default ranking', () => {
@@ -156,5 +178,26 @@ describe('ranking and sweep', () => {
     const best = rank(rows, DEFAULT_WEIGHTS)[0];
     expect(best.support).toBe(0);
     expect(best.rough).toBe(0);
+  });
+});
+
+describe('stair-stepping', () => {
+  // A 10 mm cube standing on a 20 × 20 × 1 mm base.
+  const pos = soup(box([-5, -5, 0], [15, 15, 1]), box([0, 0, 1], [10, 10, 11]));
+  const run = (baseMode: 'cut' | 'keep', tilt: number) => {
+    const fd = computeFaceData(pos), im = indexMesh(pos);
+    const s = { ...DEFAULT_SETTINGS, baseMode, baseTop: 1 };
+    const p = prepare(fd, im.vertices, im.indices, new Uint8Array(fd.count), [], s, 61, { weight: new Float32Array(fd.count).fill(1), parts: [] });
+    return evaluate(p, tilt, 0).auto!.stair;
+  };
+
+  it('skips flat tops, counts shallow ones, and ignores steep ones', () => {
+    expect(run('cut', 0)).toBe(0); // the top prints as one clean layer
+    expect(run('cut', 10)).toBeCloseTo(100, 3); // the top is 10° from flat
+    expect(run('cut', 30)).toBe(0); // every upward face is steeper than 20°
+  });
+
+  it('ignores the base even when it is kept', () => {
+    expect(run('keep', 10)).toBeCloseTo(100, 3);
   });
 });

@@ -1,8 +1,9 @@
-// three.js viewer: model on a bed plane, per-face colours, rotated/unrotated, below view.
+// three.js viewer: model on a bed plane, per-face colours, rotated/unrotated.
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { FaceData, Vec3 } from '../core/mesh';
+import { effectiveTheme, onThemeChange } from './theme';
 
 export const CLASS_COLORS: Record<number, [number, number, number]> = {
   0: [0.72, 0.72, 0.74], // fine
@@ -41,21 +42,22 @@ export class Viewer {
   private baseMask: Uint8Array = new Uint8Array(0);
   private radius = 10;
   private pending = false;
-  private below = false;
   private baseCut = true;
   private u: Vec3 | null = null;
   private ro: ResizeObserver;
+  private offTheme: () => void;
 
   constructor(private container: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    this.renderer.setClearColor(0x1d1f24);
+    this.renderer.setClearColor(this.palette().clear);
+    this.offTheme = onThemeChange(() => this.applyScheme());
     container.appendChild(this.renderer.domElement);
     this.camera = new THREE.PerspectiveCamera(35, 1, 0.1, 5000);
     this.camera.up.set(0, 0, 1);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.addEventListener('change', () => this.requestRender());
-    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x444450, 1.1));
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x3a4a6a, 1.1));
     const key = new THREE.DirectionalLight(0xffffff, 1.4);
     key.position.set(0.5, -1, 1.5);
     this.camera.add(key);
@@ -67,7 +69,21 @@ export class Viewer {
     this.resize();
   }
 
+  /** Scene colours: a pale blue-grey in light mode, a dark, greyish navy in dark mode. */
+  private palette() {
+    return effectiveTheme() === 'dark'
+      ? { clear: 0x0e1626, gridMajor: 0x4a5a78, gridMinor: 0x1f2a3e, bed: 0x9a9a9a, bedOpacity: 0.08 }
+      : { clear: 0xe6edf7, gridMajor: 0x8ea6cc, gridMinor: 0xc5d3e8, bed: 0x808080, bedOpacity: 0.12 };
+  }
+
+  private applyScheme(): void {
+    this.renderer.setClearColor(this.palette().clear);
+    this.buildBed();
+    this.requestRender();
+  }
+
   dispose(): void {
+    this.offTheme();
     this.ro.disconnect();
     this.controls.dispose();
     this.renderer.dispose();
@@ -160,12 +176,13 @@ export class Viewer {
   private buildBed(): void {
     this.bed.clear();
     const size = Math.ceil((this.radius * 3) / 10) * 10;
-    const grid = new THREE.GridHelper(size, size / 5, 0x555a66, 0x353943);
+    const pal = this.palette();
+    const grid = new THREE.GridHelper(size, size / 5, pal.gridMajor, pal.gridMinor);
     grid.rotation.x = Math.PI / 2;
     this.bed.add(grid);
     const plane = new THREE.Mesh(
       new THREE.PlaneGeometry(size, size),
-      new THREE.MeshBasicMaterial({ color: 0x2a3a55, transparent: true, opacity: 0.35, side: THREE.DoubleSide, depthWrite: false }),
+      new THREE.MeshBasicMaterial({ color: pal.bed, transparent: true, opacity: pal.bedOpacity, side: THREE.DoubleSide, depthWrite: false }),
     );
     plane.position.z = -0.01;
     this.bed.add(plane);
@@ -183,7 +200,6 @@ export class Viewer {
     mat.opacity = this.baseCut ? 0.3 : 1;
     mat.depthWrite = !this.baseCut;
     mat.needsUpdate = true;
-    this.baseMesh.visible = !this.below;
     this.requestRender();
   }
 
@@ -278,22 +294,10 @@ export class Viewer {
     this.requestRender();
   }
 
-  setBelowView(on: boolean): void {
-    this.below = on;
-    this.bed.visible = !on;
-    this.applyBaseStyle();
-    this.resetCamera();
-  }
-
   resetCamera(): void {
     const r = this.radius;
     const target = new THREE.Vector3(0, 0, r * 0.8);
-    if (this.below) {
-      this.camera.position.set(0, -0.35 * r, -3.2 * r);
-      target.set(0, 0, r * 0.5);
-    } else {
-      this.camera.position.set(-2.6 * r, -2.2 * r, 1.8 * r);
-    }
+    this.camera.position.set(-2.6 * r, -2.2 * r, 1.8 * r);
     this.controls.target.copy(target);
     this.camera.lookAt(target);
     this.controls.update();

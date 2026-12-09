@@ -93,8 +93,6 @@ function negAxis(a: AxisName): AxisName {
 export interface LeanLabels {
   front: AxisName;
   right: AxisName;
-  /** Possessive used in words, e.g. "its", "their", "the figure's". */
-  possessive: string;
 }
 
 export interface LeanDescription {
@@ -131,8 +129,8 @@ export function describeLean(u: Vec3, labels: LeanLabels): LeanDescription {
   const axisText = axisParts.filter(([d]) => Math.round(d) >= 1).map(([d, n]) => `${Math.round(d)}° toward ${n}`);
   const axes = axisText.length ? axisText.join(', ') : 'upright';
 
-  const p = labels.possessive.trim();
-  const side = (v: number) => (v >= 0 ? `${p} right` : `${p} left`);
+  // Always "its": the app doesn't care which character the model represents.
+  const side = (v: number) => (v >= 0 ? 'its right' : 'its left');
   const fb = (v: number) => (v >= 0 ? 'forward' : 'back');
   const parts: { mag: number; primary: string; secondary: string }[] = [
     { mag: Math.abs(towardRight), primary: `toward ${side(towardRight)}`, secondary: `toward ${side(towardRight)}` },

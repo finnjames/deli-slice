@@ -8,8 +8,10 @@ import {
   type FeatureAxes, type OrientationResult, type Settings, type Weights,
 } from './core/analysis';
 import { featureAxes, selectBox, CentroidGrid, MAX_FEATURES } from './core/features';
+import { infoBtn, setupInfo } from './ui/info';
 import { describeLean, orientPositions, slicerWorldAngles, validLabels, type AxisName, type LeanLabels } from './core/orient';
 import { Viewer, FEATURE_COLORS, CLASS_COLORS } from './ui/viewer';
+import { effectiveTheme, onThemeChange, toggleTheme } from './ui/theme';
 import type { WorkerRequest, WorkerResponse } from './worker/sweep.worker';
 import type { GeoRequest, GeoResponse } from './worker/geometry.worker';
 import type { Adjacency } from './core/adjacency';
@@ -38,10 +40,14 @@ const state = {
   model: null as Model | null,
   settings: { ...DEFAULT_SETTINGS } as Settings,
   featureBits: new Uint8Array(0),
-  features: Array.from({ length: MAX_FEATURES }, (_, i): FeatureSlot => ({ name: `feature ${i + 1}`, axes: null, faces: 0 })),
+  features: Array.from({ length: MAX_FEATURES }, (_, i): FeatureSlot => ({ name: `Feature ${i + 1}`, axes: null, faces: 0 })),
+  /** How many feature slots are shown; “Add feature” raises it, up to MAX_FEATURES. */
+  featureCount: 1,
+  /** The feature being painted (null = not painting; clicks and drags orbit). */
   activeFeature: 0,
-  weights: structuredClone(DEFAULT_WEIGHTS) as Weights,
-  labels: { front: '-X', right: '+Y', possessive: 'its' } as LeanLabels,
+  painting: false,
+  weights: structuredClone(DEFAULT_WEIGHTS),
+  labels: { front: '-X', right: '+Y' } as LeanLabels,
   rows: [] as OrientationResult[],
   /** Feature slot index for each entry in rows[i].features. */
   rowSlots: [] as number[],
@@ -49,14 +55,17 @@ const state = {
   score: new Map<OrientationResult, number>(),
   rankIdx: new Map<OrientationResult, number>(),
   selected: null as OrientationResult | null,
-  cmpA: null as OrientationResult | null,
-  cmpB: null as OrientationResult | null,
   sortKey: 'rank',
+  /** Show every row instead of the first TOP_ROWS. */
+  showAll: false,
   sortAsc: true,
-  unrotated: false,
   showFeatures: true,
   sweepId: 0,
-  overlay: 'overhang' as 'overhang' | 'thickness' | 'segments' | 'importance',
+  overlay: 'importance' as 'overhang' | 'thickness' | 'segments' | 'importance',
+  /** Whether the selected-orientation metrics are expanded under “See metrics”. */
+  showMetrics: false,
+  /** Show every metric column; otherwise Auto hides the ones that don't drive its ranking. */
+  allColumns: false,
   tool: 'orbit' as 'orbit' | 'grow' | 'segment' | 'brush',
   geo: {
     session: 0,
@@ -71,7 +80,7 @@ const state = {
 };
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
-const fmt = (x: number, d = 1) => (Number.isFinite(x) ? x.toFixed(d) : '—');
+const fmt = (x: number, d = 1) => (Number.isFinite(x) ? x.toFixed(d) : '–');
 const keyOf = (r: OrientationResult) => `${r.tilt}|${r.az}`;
 
 // ---------------- viewer ----------------
@@ -86,7 +95,7 @@ let workerBusy = false;
 function newWorker(): Worker {
   const w = new Worker(new URL('./worker/sweep.worker.ts', import.meta.url), { type: 'module' });
   w.onmessage = (e: MessageEvent<WorkerResponse>) => onWorkerMessage(e.data);
-  w.onerror = (e) => setStatus(`Worker error: ${e.message}`);
+  w.onerror = (e) => setStatus(`Sweep worker crashed: ${e.message}`);
   const m = state.model;
   if (m) {
     const msg: WorkerRequest = { type: 'load', fd: m.fd, vertices: m.im.vertices, indices: m.im.indices };
@@ -105,7 +114,7 @@ function onWorkerMessage(m: WorkerResponse): void {
     workerBusy = false;
     $<HTMLProgressElement>('progress').hidden = true;
     state.rows = m.rows;
-    setStatus(`${m.rows.length} orientations in ${(m.ms / 1000).toFixed(1)} s (${state.model!.fd.count.toLocaleString()} faces).`);
+    setStatus(`Swept ${m.rows.length} orientations in ${(m.ms / 1000).toFixed(1)} s.`);
     afterResults();
   } else if (m.type === 'error') {
     workerBusy = false;
@@ -120,9 +129,22 @@ function scheduleSweep(delay = 350): void {
   sweepTimer = window.setTimeout(runSweep, delay);
 }
 
+/**
+ * Auto ranks by importance, which part analysis produces. Until rows carry Auto metrics, Auto
+ * shows a loading state rather than ranking by something else.
+ */
+function autoPending(): boolean {
+  return state.weights.mode === 'auto' && !(state.rows.length > 0 && state.rows.every((r) => r.auto));
+}
+
 function runSweep(): void {
   const m = state.model;
   if (!m) return;
+  if (state.weights.mode === 'auto' && !state.geo.importance) {
+    // Part analysis re-runs the sweep when it finishes.
+    renderPending();
+    return;
+  }
   if (!worker) worker = newWorker();
   else if (workerBusy) {
     worker.terminate();
@@ -173,7 +195,7 @@ async function loadFile(file: File): Promise<void> {
     state.featureBits = new Uint8Array(fd.count);
     state.features.forEach((f) => { f.axes = null; f.faces = 0; });
     updateFeatureToggle();
-    state.selected = state.cmpA = state.cmpB = null;
+    state.selected = null;
     state.rows = [];
     state.settings.baseTop = detected.top ?? bb.min[2] - 1;
     $('file-name').textContent = `${file.name} · ${fd.count.toLocaleString()} triangles · ${fmt(bb.max[0] - bb.min[0])}×${fmt(bb.max[1] - bb.min[1])}×${fmt(bb.max[2] - bb.min[2])} mm`;
@@ -181,6 +203,7 @@ async function loadFile(file: File): Promise<void> {
     worker = newWorker();
     workerBusy = false;
     state.preview = null;
+    setStatus('');
     setupBaseControls();
     startGeometry();
     renderFeatures();
@@ -215,6 +238,36 @@ function currentBaseMask(): Uint8Array {
   return baseMask(m.fd, state.settings.baseTop);
 }
 
+/**
+ * Range sliders draw their filled part from --fill, so they look alike in every browser. A slider
+ * with data-default also draws a dot there (--def) and, while dragged, snaps to it from within
+ * 3% of its range (or one step, if larger). Keyboard steps never snap, so every value stays reachable.
+ */
+function syncRange(el: HTMLInputElement): void {
+  const min = +el.min || 0, max = el.max === '' ? 100 : +el.max;
+  const frac = (v: number) => (max > min ? Math.min(1, Math.max(0, (v - min) / (max - min))) : 0);
+  el.style.setProperty('--fill', `${frac(+el.value) * 100}%`);
+  if (el.dataset.default !== undefined && el.dataset.default !== '') el.style.setProperty('--def', String(frac(+el.dataset.default)));
+  else el.style.removeProperty('--def');
+}
+let rangeDragging: HTMLInputElement | null = null;
+document.addEventListener('pointerdown', (e) => {
+  if (e.target instanceof HTMLInputElement && e.target.type === 'range') rangeDragging = e.target;
+}, true);
+document.addEventListener('pointerup', () => { rangeDragging = null; }, true);
+// Capture phase, so each slider's own handler already sees the snapped value.
+document.addEventListener('input', (e) => {
+  const el = e.target;
+  if (!(el instanceof HTMLInputElement) || el.type !== 'range') return;
+  const def = el.dataset.default;
+  if (el === rangeDragging && def !== undefined && def !== '') {
+    const span = (+el.max || 100) - (+el.min || 0);
+    const zone = Math.max(0.03 * span, +el.step || 0);
+    if (Math.abs(+el.value - +def) <= zone + 1e-9) el.value = def;
+  }
+  syncRange(el);
+}, true);
+
 function setupBaseControls(): void {
   const m = state.model!;
   const range = $<HTMLInputElement>('base-top');
@@ -224,11 +277,15 @@ function setupBaseControls(): void {
   range.max = String(m.bb.min[2] + 0.5 * H);
   const top = state.settings.baseTop ?? m.bb.min[2];
   range.value = String(top);
+  range.dataset.default = m.detected.top !== null ? String(m.detected.top) : '';
+  syncRange(range);
   num.value = top.toFixed(2);
   const d = m.detected;
+  // The base-top controls only need attention when detection fails.
+  $<HTMLDetailsElement>('base-adjust').open = d.top === null;
   $('base-detected').textContent = d.top !== null
-    ? `Detected flat base top at z = ${d.top.toFixed(2)} mm (${d.flatArea.toFixed(0)} mm² flat area).`
-    : 'No flat base detected; nothing is treated as base unless you raise the slider.';
+    ? `Base top detected at z = ${d.top.toFixed(2)} mm (${d.flatArea.toFixed(0)} mm² flat).`
+    : 'No flat base found. Raise “Base top” to mark one.';
 }
 
 let baseViewTimer = 0;
@@ -236,6 +293,7 @@ function setBaseTop(v: number): void {
   if (!Number.isFinite(v)) return;
   state.settings.baseTop = v;
   $<HTMLInputElement>('base-top').value = String(v);
+  syncRange($<HTMLInputElement>('base-top'));
   $<HTMLInputElement>('base-top-num').value = v.toFixed(2);
   clearTimeout(baseViewTimer);
   baseViewTimer = window.setTimeout(() => { refreshModelView(false); rerunThin(); }, 80);
@@ -260,7 +318,8 @@ document.querySelectorAll<HTMLInputElement>('input[name="base-mode"]').forEach((
 
 // ---------------- thresholds ----------------
 
-for (const [id, key] of [['th-support', 'supportDeg'], ['th-rough', 'roughDeg'], ['th-bed', 'bedExclusion']] as const) {
+// Rough-overhang angle, bed exclusion, and footprint trim are fixed at their defaults (settings review).
+for (const [id, key] of [['th-support', 'supportDeg']] as const) {
   $<HTMLInputElement>(id).addEventListener('change', (e) => {
     const v = +(e.target as HTMLInputElement).value;
     if (!Number.isFinite(v)) return;
@@ -286,25 +345,31 @@ const vecStr = (v: Vec3) => `(${v.map((x) => x.toFixed(2)).join(', ')})`;
 
 function renderFeatures(): void {
   const host = $('features');
+  // Park the paint tools first: clearing the list would otherwise take them out of the page.
+  $('paint-holder').appendChild($('paint-tools'));
   host.innerHTML = '';
-  state.features.forEach((f, k) => {
+  state.features.slice(0, state.featureCount).forEach((f, k) => {
+    const painting = state.painting && state.activeFeature === k;
+    const last = k === state.featureCount - 1 && k > 0;
     const el = document.createElement('div');
-    el.className = 'feat';
+    el.className = `feat${painting ? ' painting' : ''}`;
     const c = FEATURE_COLORS[k].map((x) => Math.round(x * 255)).join(',');
     const bb = state.model?.bb;
     const d = (i: number, hi: boolean) => (bb ? (hi ? bb.max[i] : bb.min[i]).toFixed(1) : '');
     el.innerHTML = `
       <div class="head">
-        <input type="radio" name="active-feature" ${state.activeFeature === k ? 'checked' : ''} title="Active for brush" />
         <span class="dot" style="background: rgb(${c})"></span>
         <input type="text" value="${f.name.replace(/"/g, '&quot;')}" />
-        <span class="muted small">${f.faces} faces</span>
+        <span class="muted small">${plural(f.faces, 'face')}</span>
+        <button class="small-btn paint" aria-pressed="${painting}" title="${painting ? 'Stop painting' : 'Paint faces onto this feature'}">Paint</button>
         <button class="small-btn clear">Clear</button>
+        ${last ? '<button class="small-btn remove" title="Remove this feature">Remove</button>' : ''}
       </div>
+      <div class="tools-slot"></div>
       <div class="axes">${f.axes
         ? `Long ${vecStr(f.axes.long)} · ${f.axes.extents[0].toFixed(1)} mm<br>Width ${vecStr(f.axes.width)} · ${f.axes.extents[1].toFixed(1)} mm<br>Thickness ${vecStr(f.axes.thick)} · ${f.axes.extents[2].toFixed(1)} mm`
-        : 'Not defined. Use a detected part, a click tool, or box selection.'}</div>
-      <details><summary class="small">Box selection (face centroids)</summary>
+        : 'Empty. Add faces with a detected part’s “Use as”, a click tool, or “Box selection”.'}</div>
+      <details><summary class="small">Box selection ${infoBtn('Box selection', 'Selects faces inside the box, in the file’s coordinates. Replace swaps this feature’s faces for them. Add and Remove change the feature.')}</summary>
         <div class="box">
           <span></span><span class="muted">min</span><span class="muted">max</span>
           <span>x</span><input data-b="x0" type="number" step="0.5" value="${d(0, false)}" /><input data-b="x1" type="number" step="0.5" value="${d(0, true)}" />
@@ -315,9 +380,18 @@ function renderFeatures(): void {
           <button class="small-btn apply">Apply</button>
         </div>
       </details>`;
-    (el.querySelector('input[type="radio"]') as HTMLInputElement).addEventListener('change', () => { state.activeFeature = k; });
+    if (painting) el.querySelector('.tools-slot')!.appendChild($('paint-tools'));
+    (el.querySelector('.paint') as HTMLButtonElement).addEventListener('click', () => setPainting(painting ? null : k));
+    el.querySelector<HTMLButtonElement>('.remove')?.addEventListener('click', () => {
+      for (let i = 0; i < state.featureBits.length; i++) state.featureBits[i] &= ~(1 << k);
+      f.name = `Feature ${k + 1}`;
+      state.featureCount--;
+      if (state.activeFeature === k) { state.activeFeature = 0; if (state.painting) setPainting(null, false); }
+      featuresChanged(k);
+      renderThinList();
+    });
     (el.querySelector('input[type="text"]') as HTMLInputElement).addEventListener('change', (e) => {
-      f.name = (e.target as HTMLInputElement).value || `feature ${k + 1}`;
+      f.name = (e.target as HTMLInputElement).value || `Feature ${k + 1}`;
       if (f.axes) f.axes.name = f.name;
       renderTable();
       renderSelected();
@@ -341,7 +415,33 @@ function renderFeatures(): void {
     });
     host.appendChild(el);
   });
+  const add = $('add-feature');
+  const full = state.featureCount >= MAX_FEATURES;
+  add.setAttribute('aria-disabled', String(full));
+  add.title = full ? 'There’s a three-feature limit.' : 'Add another feature';
 }
+
+/** Start painting feature k (null stops). Painting turns the click tools on in the 3D view. */
+function setPainting(k: number | null, render = true): void {
+  state.painting = k !== null;
+  if (k !== null) state.activeFeature = k;
+  state.tool = state.painting ? (document.querySelector<HTMLInputElement>('input[name="tool"]:checked')!.value as typeof state.tool) : 'orbit';
+  viewer.controls.enabled = state.tool !== 'brush';
+  if (render) renderFeatures();
+}
+
+/** Show one more feature slot; returns its index, or null at the limit. */
+function addFeature(): number | null {
+  if (state.featureCount >= MAX_FEATURES) return null;
+  state.featureCount++;
+  renderFeatures();
+  renderThinList();
+  return state.featureCount - 1;
+}
+$('add-feature').addEventListener('click', () => {
+  const k = addFeature();
+  if (k !== null) setPainting(k);
+});
 
 function featuresChanged(k: number): void {
   recomputeFeature(k);
@@ -359,22 +459,18 @@ let geoMain: Worker | null = null;
 
 function geoStatus(t: string): void {
   $('geo-status').textContent = t;
+  if (state.model && autoPending()) renderPending();
 }
 
 function thinOptions() {
   return {
     ...DEFAULT_THIN,
     maxThickness: +$<HTMLInputElement>('thin-max').value || DEFAULT_THIN.maxThickness,
-    minArea: +$<HTMLInputElement>('thin-min').value || 0,
   };
 }
 
 function segOptions() {
-  return {
-    ...DEFAULT_SEGMENT,
-    levels: Math.round(+$<HTMLInputElement>('seg-levels').value) || DEFAULT_SEGMENT.levels,
-    smoothness: +$<HTMLInputElement>('seg-smooth').value,
-  };
+  return { ...DEFAULT_SEGMENT };
 }
 
 /** Faces excluded from thin-part detection: the base, when it will be cut off. */
@@ -403,7 +499,7 @@ function startGeometry(): void {
   const chunk = 8192;
   let next = 0, done = 0;
   const t0 = performance.now();
-  geoStatus(`Part analysis: measuring thickness (${nw} workers)…`);
+  geoStatus(`Part analysis: measuring thickness (${plural(nw, 'worker')})…`);
   const dispatch = (w: Worker) => {
     if (next >= n) return;
     const start = next, end = Math.min(n, next + chunk);
@@ -441,14 +537,14 @@ function finishThickness(raw: Float32Array, session: number, ms: number): void {
   geoMain.onmessage = (e: MessageEvent<GeoResponse>) => {
     if (session !== state.geo.session) return;
     const r = e.data;
-    if (r.type === 'error') geoStatus(`Part finding failed: ${r.message}`);
+    if (r.type === 'error') geoStatus(`Part analysis failed: ${r.message}`);
     else if (r.type === 'analyzed') {
       state.geo.adj = r.adj;
       state.geo.thickness = r.thickness;
       state.geo.parts = r.parts;
       state.geo.seg = r.seg;
       state.geo.importance = r.importance;
-      geoStatus(`Part analysis done in ${((ms + r.ms) / 1000).toFixed(1)} s: ${r.parts.filter((p) => p.elongated).length} elongated thin parts, ${r.seg.segments.length} segments.`);
+      geoStatus(`Part analysis done in ${((ms + r.ms) / 1000).toFixed(1)} s: ${plural(r.parts.filter((p) => p.elongated).length, 'elongated thin part')}, ${plural(r.seg.segments.length, 'segment')}.`);
       renderThinList();
       renderWeights();
       refreshColors();
@@ -463,7 +559,7 @@ function finishThickness(raw: Float32Array, session: number, ms: number): void {
       refreshColors();
     } else if (r.type === 'segment') {
       state.geo.seg = r.seg;
-      geoStatus(`Part analysis: ${r.seg.segments.length} segments.`);
+      geoStatus(`Re-segmented into ${plural(r.seg.segments.length, 'segment')}.`);
       refreshColors();
     }
   };
@@ -480,13 +576,7 @@ function rerunThin(): void {
   geoMain.postMessage(msg);
 }
 
-for (const id of ['thin-max', 'thin-min']) $(id).addEventListener('change', rerunThin);
-$('seg-run').addEventListener('click', () => {
-  if (!geoMain || !state.geo.adj) return;
-  geoStatus('Part analysis: segmenting…');
-  const msg: GeoRequest = { type: 'segment', segment: segOptions() };
-  geoMain.postMessage(msg);
-});
+$('thin-max').addEventListener('change', rerunThin);
 
 function assignFaces(slot: number, faces: ArrayLike<number>, name: string | null, mode: 'replace' | 'add' | 'remove'): void {
   const b = 1 << slot;
@@ -496,7 +586,7 @@ function assignFaces(slot: number, faces: ArrayLike<number>, name: string | null
     state.featureBits[f] = mode === 'remove' ? state.featureBits[f] & ~b : state.featureBits[f] | b;
   }
   const f = state.features[slot];
-  if (name && /^feature \d$/.test(f.name)) f.name = name;
+  if (name && /^Feature \d$/.test(f.name)) f.name = name;
   featuresChanged(slot);
 }
 
@@ -516,7 +606,8 @@ function renderThinList(): void {
       <div class="acts">
         <button class="small-btn prev ${state.preview?.key === key ? 'on' : ''}">Preview</button>
         <span class="muted">Use as</span>
-        ${state.features.map((f, k) => `<button class="small-btn use" data-k="${k}" title="Replace ${f.name}">${k + 1}</button>`).join('')}
+        ${state.features.slice(0, state.featureCount).map((f, k) => `<button class="small-btn use" data-k="${k}" title="Replace ${f.name}">${k + 1}</button>`).join('')}
+        ${state.featureCount < MAX_FEATURES ? '<button class="small-btn use" data-k="new" title="Make a new feature from this part">New</button>' : ''}
       </div>`;
     (el.querySelector('.prev') as HTMLButtonElement).onclick = () => {
       state.preview = state.preview?.key === key ? null : { key, faces: p.faces };
@@ -526,7 +617,9 @@ function renderThinList(): void {
     el.querySelectorAll<HTMLButtonElement>('.use').forEach((btn) => {
       btn.onclick = () => {
         state.preview = null;
-        assignFaces(+btn.dataset.k!, p.faces, label.toLowerCase(), 'replace');
+        const k = btn.dataset.k === 'new' ? addFeature() : +btn.dataset.k!;
+        if (k === null) return;
+        assignFaces(k, p.faces, label, 'replace');
         renderThinList();
       };
     });
@@ -538,7 +631,7 @@ function renderThinList(): void {
   });
   if (rest.length) {
     const d = document.createElement('details');
-    d.innerHTML = `<summary class="small">${rest.length} other thin region${rest.length > 1 ? 's' : ''}</summary>`;
+    d.innerHTML = `<summary class="small">${plural(rest.length, 'other thin region')}</summary>`;
     host.appendChild(d);
     const inner = document.createElement('div');
     d.appendChild(inner);
@@ -556,17 +649,24 @@ const advanced = $<HTMLDetailsElement>('advanced');
 try { advanced.open = localStorage.getItem('deli-slice.advanced') === '1'; } catch { /* storage unavailable */ }
 advanced.addEventListener('toggle', () => {
   try { localStorage.setItem('deli-slice.advanced', advanced.open ? '1' : '0'); } catch { /* storage unavailable */ }
+  // “Color: segments” only helps with “Pick segment”, which lives in this panel.
+  document.querySelector<HTMLOptionElement>('#tb-overlay option[value="segments"]')!.hidden = !advanced.open;
   if (!advanced.open) {
-    // Closing the panel turns off click tools and previews so nothing selects invisibly.
-    const orbit = document.querySelector<HTMLInputElement>('input[name="tool"][value="orbit"]');
-    if (orbit && !orbit.checked) { orbit.checked = true; orbit.dispatchEvent(new Event('change')); }
+    if (state.overlay === 'segments') {
+      state.overlay = 'importance';
+      $<HTMLSelectElement>('tb-overlay').value = 'importance';
+      refreshColors();
+    }
+    // Closing the panel stops painting and previews so nothing selects invisibly.
+    if (state.painting) setPainting(null);
     if (state.preview) { state.preview = null; renderThinList(); refreshColors(); }
   }
 });
 
 /** "Show features" only matters once a feature has faces. */
 function updateFeatureToggle(): void {
-  $('tb-features-wrap').hidden = !state.features.some((f) => f.faces > 0);
+  const any = state.features.some((f) => f.faces > 0);
+  $('tb-features-wrap').hidden = !any;
 }
 
 // ---------------- click tools ----------------
@@ -574,6 +674,7 @@ function updateFeatureToggle(): void {
 document.querySelectorAll<HTMLInputElement>('input[name="tool"]').forEach((el) =>
   el.addEventListener('change', () => {
     state.tool = el.value as typeof state.tool;
+    if (!state.painting) state.tool = 'orbit';
     $('tool-grow').hidden = state.tool !== 'grow';
     $('tool-brush').hidden = state.tool !== 'brush';
     viewer.controls.enabled = state.tool !== 'brush';
@@ -603,7 +704,7 @@ function brushAt(x: number, y: number): void {
 function clickSelect(x: number, y: number, remove: boolean): void {
   const m = state.model;
   if (!m) return;
-  if (!state.geo.adj) { setStatus('Wait for the thickness pass to finish before using this tool.'); return; }
+  if (!state.geo.adj) { setStatus('This tool is available once part analysis finishes.'); return; }
   const hit = viewer.pick(x, y);
   if (!hit) return;
   const exclude = state.settings.baseMode === 'cut' ? currentBaseMask() : null;
@@ -668,32 +769,35 @@ function renderWeights(): void {
   const host = $('weights');
   const w = state.weights;
   host.innerHTML = '';
-  if (w.mode === 'auto') { renderAutoWeights(host); return; }
+  if (w.mode === 'auto') { renderAutoWeights(host); host.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach(syncRange); return; }
   if (w.mode !== 'weighted') return;
-  const add = (label: string, get: () => number, set: (v: number) => void) => {
+  const add = (label: string, text: string, get: () => number, set: (v: number) => void, def: number) => {
     const row = document.createElement('div');
     row.className = 'row small';
-    row.innerHTML = `<label>${label}</label><input type="range" min="0" max="2" step="0.1" value="${get()}" /><span>${get().toFixed(1)}</span>`;
+    row.innerHTML = `<span class="lbl"><label>${label}</label>${infoBtn(label, text)}</span><input type="range" min="0" max="2" step="0.1" value="${get()}" data-default="${def}" /><span class="val">${get().toFixed(1)}</span>`;
     const inp = row.querySelector('input') as HTMLInputElement;
     inp.addEventListener('input', () => {
       set(+inp.value);
-      (row.querySelector('span') as HTMLElement).textContent = (+inp.value).toFixed(1);
+      (row.querySelector('.val') as HTMLElement).textContent = (+inp.value).toFixed(1);
       reRank();
     });
+    // On release, re-sweep so the 1° refinement follows the new top 5.
+    inp.addEventListener('change', () => scheduleSweep(0));
     host.appendChild(row);
   };
-  add('Support-needed area', () => w.support, (v) => (w.support = v));
-  add('Rough-overhang area', () => w.rough, (v) => (w.rough = v));
-  add('Build height', () => w.height, (v) => (w.height = v));
+  add('Support area', 'How much to avoid area that needs supports.', () => w.support, (v) => (w.support = v), DEFAULT_WEIGHTS.support);
+  add('Rough overhang area', 'How much to avoid shallow overhangs, which print rough.', () => w.rough, (v) => (w.rough = v), DEFAULT_WEIGHTS.rough);
+  add('Build height', 'How much to prefer shorter prints. Taller prints take longer and have more chances to fail.', () => w.height, (v) => (w.height = v), DEFAULT_WEIGHTS.height);
   state.features.forEach((f, k) => {
     if (!f.axes) return;
-    add(`${f.name}: steep long axis`, () => w.featureElev[k], (v) => (w.featureElev[k] = v));
-    add(`${f.name}: support area`, () => w.featureSupport[k], (v) => (w.featureSupport[k] = v));
+    add(`${f.name}: steep long axis`, 'How much to stand this feature upright. Thin blades print best standing up.', () => w.featureElev[k], (v) => (w.featureElev[k] = v), 0);
+    add(`${f.name}: support area`, 'How much to keep supports off this feature.', () => w.featureSupport[k], (v) => (w.featureSupport[k] = v), 0);
   });
   const note = document.createElement('p');
   note.className = 'muted small';
-  note.textContent = 'Each metric is scaled 0–1 across all rows, then weighted and summed; lower is better.';
+  note.textContent = 'Each metric is scaled 0–1 across rows, weighted, and summed. Lower is better.';
   host.appendChild(note);
+  host.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach(syncRange);
 }
 
 function renderAutoWeights(host: HTMLElement): void {
@@ -702,25 +806,39 @@ function renderAutoWeights(host: HTMLElement): void {
   const intro = document.createElement('p');
   intro.className = 'muted small';
   intro.innerHTML = imp
-    ? 'Ranks by support and rough overhang on <b>important</b> surfaces (thin and finely detailed faces count up to 4×), and by how flat the detected thin parts lie. Use “Color: importance” to see the weights.'
-    : 'Waiting for the thickness pass; rows are ranked by support area until it finishes.';
+    ? 'Ranks by the five measures below. Thin and detailed faces count up to 4×.'
+    : 'Automatic ranking starts when part analysis finishes.';
   host.appendChild(intro);
-  const add = (label: string, title: string, get: () => number, set: (v: number) => void) => {
+  const add = (label: string, text: string, get: () => number, set: (v: number) => void, def: number) => {
     const row = document.createElement('div');
     row.className = 'row small';
-    row.title = title;
-    row.innerHTML = `<label>${label}</label><input type="range" min="0" max="2" step="0.1" value="${get()}" /><span>${get().toFixed(1)}</span>`;
+    row.innerHTML = `<span class="lbl"><label>${label}</label>${infoBtn(label, text)}</span><input type="range" min="0" max="2" step="0.1" value="${get()}" data-default="${def}" /><span class="val">${get().toFixed(1)}</span>`;
     const inp = row.querySelector('input') as HTMLInputElement;
     inp.addEventListener('input', () => {
       set(+inp.value);
-      (row.querySelector('span') as HTMLElement).textContent = (+inp.value).toFixed(1);
+      (row.querySelector('.val') as HTMLElement).textContent = (+inp.value).toFixed(1);
       reRank();
     });
+    // On release, re-sweep so the 1° refinement follows the new top 5.
+    inp.addEventListener('change', () => scheduleSweep(0));
     host.appendChild(row);
   };
-  add('Supports on important faces', 'Importance-weighted support-needed area, scaled 0–1 across rows', () => w.autoSupport, (v) => (w.autoSupport = v));
-  add('Rough overhang on important faces', 'Importance-weighted rough-overhang area, scaled 0–1 across rows', () => w.autoRough, (v) => (w.autoRough = v));
-  add('Thin parts lying flat', 'Weighted mean of cos²(elevation) over the tracked thin parts: 0 = all vertical, 1 = all flat', () => w.autoThin, (v) => (w.autoThin = v));
+  add('Support on important faces', 'How much to avoid supports on detailed and thin surfaces. Supports leave scars where they touch.', () => w.autoSupport, (v) => (w.autoSupport = v), DEFAULT_WEIGHTS.autoSupport);
+  add('Rough overhang on important faces', 'How much to avoid shallow overhangs on important surfaces. They print rough even without supports.', () => w.autoRough, (v) => (w.autoRough = v), DEFAULT_WEIGHTS.autoRough);
+  add('Stair-stepping on important faces', 'How much to avoid nearly flat upward surfaces on important areas. Layers show there as visible steps. The base is ignored.', () => w.autoStair, (v) => (w.autoStair = v), DEFAULT_WEIGHTS.autoStair);
+  add('Thin parts lying flat', 'How much to keep thin parts like swords and staffs upright. Thin parts lying flat print jagged and can sag.', () => w.autoThin, (v) => (w.autoThin = v), DEFAULT_WEIGHTS.autoThin);
+  add('Small footprint', 'How much to avoid little contact with the bed. Prints with too little contact can come loose.', () => w.autoFootprint, (v) => (w.autoFootprint = v), DEFAULT_WEIGHTS.autoFootprint);
+  const minRow = document.createElement('div');
+  minRow.className = 'row small';
+  minRow.innerHTML = `<span class="lbl"><label for="fp-min">Minimum footprint (mm²)</label>${infoBtn('Minimum footprint', 'Contact with the bed below this area is penalized. Raise it if tilted prints come loose. It often decides how far the top pick tilts.')}</span><input id="fp-min" type="number" min="0" step="5" value="${w.footprintMin}" />`;
+  (minRow.querySelector('input') as HTMLInputElement).addEventListener('change', (e) => {
+    const v = +(e.target as HTMLInputElement).value;
+    if (!Number.isFinite(v) || v < 0) return;
+    w.footprintMin = v;
+    reRank();
+    scheduleSweep(0);
+  });
+  host.appendChild(minRow);
   if (imp && imp.parts.length) {
     const list = document.createElement('div');
     list.className = 'small muted';
@@ -741,10 +859,12 @@ function renderAutoWeights(host: HTMLElement): void {
 $<HTMLSelectElement>('rank-mode').addEventListener('change', (e) => {
   state.weights.mode = (e.target as HTMLSelectElement).value as Weights['mode'];
   renderWeights();
+  if (autoPending()) state.selected = null;
+  else if (!state.selected) state.selected = rank(state.rows, weightsForRows())[0] ?? null;
   reRank();
+  refreshSelectedView();
   scheduleSweep(0); // refine around the new top 5
 });
-$('rerun').addEventListener('click', () => runSweep());
 
 /** Weights are stored per feature slot; ranking functions index by result feature position. */
 function weightsForRows(): Weights {
@@ -754,7 +874,7 @@ function weightsForRows(): Weights {
 
 function reRank(): void {
   const w = weightsForRows();
-  const front = paretoFront(state.rows, w.mode);
+  const front = paretoFront(state.rows, w);
   state.pareto = new Map(state.rows.map((r, i) => [r, front[i]]));
   const ranked = rank(state.rows, w);
   state.rankIdx = new Map(ranked.map((r, i) => [r, i + 1]));
@@ -766,11 +886,9 @@ function reRank(): void {
 function afterResults(): void {
   // Keep the selection on the same orientation if it still exists.
   const find = (r: OrientationResult | null) => (r ? state.rows.find((x) => keyOf(x) === keyOf(r)) ?? null : null);
-  state.cmpA = find(state.cmpA);
-  state.cmpB = find(state.cmpB);
   const prevSel = find(state.selected);
   reRank();
-  state.selected = prevSel ?? rank(state.rows, weightsForRows())[0] ?? null;
+  state.selected = autoPending() ? null : prevSel ?? rank(state.rows, weightsForRows())[0] ?? null;
   renderTable();
   refreshSelectedView();
 }
@@ -787,21 +905,21 @@ $<HTMLSelectElement>('lbl-right').value = state.labels.right;
 function labelsChanged(): void {
   const front = $<HTMLSelectElement>('lbl-front').value as AxisName;
   const right = $<HTMLSelectElement>('lbl-right').value as AxisName;
-  state.labels = { front, right, possessive: $<HTMLInputElement>('lbl-poss').value || "the model's" };
+  state.labels = { front, right };
   let warn = '';
-  if (!validLabels(front, right)) warn = 'Front and right must be on different axes.';
+  if (!validLabels(front, right)) warn = '“Front” and “Right” must be on different axes.';
   else {
     // Right-handed check: right should equal front × up.
     const f = front[1] === 'X' ? [front[0] === '+' ? 1 : -1, 0] : [0, front[0] === '+' ? 1 : -1];
     const expected = [f[1], -f[0]]; // front × z
     const r = right[1] === 'X' ? [right[0] === '+' ? 1 : -1, 0] : [0, right[0] === '+' ? 1 : -1];
-    if (expected[0] !== r[0] || expected[1] !== r[1]) warn = 'Right is mirrored relative to front (a figure facing front would have its right on the other side).';
+    if (expected[0] !== r[0] || expected[1] !== r[1]) warn = '“Right” is mirrored: a model facing front would have its right on the other side.';
   }
   $('lbl-warn').textContent = warn;
   renderTable();
   renderSelected();
 }
-for (const id of ['lbl-front', 'lbl-right', 'lbl-poss']) $(id).addEventListener('change', labelsChanged);
+for (const id of ['lbl-front', 'lbl-right']) $(id).addEventListener('change', labelsChanged);
 
 // ---------------- table ----------------
 
@@ -817,59 +935,75 @@ interface Col {
 function columns(): Col[] {
   const cols: Col[] = [
     { key: 'rank', label: '#', value: (r) => state.rankIdx.get(r) ?? 0 },
-    { key: 'pareto', label: 'P', title: 'Pareto front: no other row is at least as good on every metric and better on one. Metrics: support, rough, and feature long-axis elevation; in Auto mode, the three auto metrics.', value: (r) => (state.pareto.get(r) ? 0 : 1), render: (r) => (state.pareto.get(r) ? '★' : ''), cls: 'pareto' },
+    { key: 'pareto', label: '★', title: 'Best trade-offs. No other row is better on every measure.', value: (r) => (state.pareto.get(r) ? 0 : 1), render: (r) => (state.pareto.get(r) ? '★' : ''), cls: 'pareto' },
     { key: 'tilt', label: 'Tilt°', value: (r) => r.tilt, cls: 'tilt' },
     { key: 'az', label: 'Az°', value: (r) => r.az },
-    { key: 'lean', label: 'Lean (top tips…)', cls: 'lean', value: (r) => describeLean(r.u, state.labels).words, render: (r) => { const d = describeLean(r.u, state.labels); return `<span title="${d.axes}">${d.words}</span>`; } },
     { key: 'support', label: 'Support mm²', value: (r) => r.support, render: (r) => fmt(r.support) },
     { key: 'rough', label: 'Rough mm²', value: (r) => r.rough, render: (r) => fmt(r.rough) },
     { key: 'height', label: 'Height mm', value: (r) => r.height, render: (r) => fmt(r.height) },
+    { key: 'footprint', label: 'Footprint mm²', title: 'Flat contact area with the bed.', value: (r) => -r.footprint, render: (r) => `<span class="${state.weights.mode === 'auto' && +r.footprint.toFixed(1) < state.weights.footprintMin ? 'low' : ''}">${fmt(r.footprint)}</span>` },
   ];
   state.rowSlots.forEach((slot, k) => {
     const n = state.features[slot].name;
     cols.push(
       { key: `f${k}s`, label: `${n} sup`, value: (r) => r.features[k]?.support ?? 0, render: (r) => fmt(r.features[k]?.support ?? NaN) },
       { key: `f${k}r`, label: `${n} rough`, value: (r) => r.features[k]?.rough ?? 0, render: (r) => fmt(r.features[k]?.rough ?? NaN) },
-      { key: `f${k}e`, label: `${n} long∠`, title: 'Long-axis elevation from horizontal, asin|L·u|. Steeper is better for thin blades.', value: (r) => -(r.features[k]?.longElev ?? 0), render: (r) => fmt(r.features[k]?.longElev ?? NaN, 0) },
-      { key: `f${k}t`, label: `${n} thick∠`, title: 'Thickness-axis tilt, asin|T·u|', value: (r) => r.features[k]?.thickTilt ?? 0, render: (r) => fmt(r.features[k]?.thickTilt ?? NaN, 0) },
+      { key: `f${k}e`, label: `${n} long∠`, title: 'How steeply the feature’s long axis stands. Steeper is better for blades.', value: (r) => -(r.features[k]?.longElev ?? 0), render: (r) => fmt(r.features[k]?.longElev ?? NaN, 0) },
+      { key: `f${k}t`, label: `${n} thick∠`, title: 'How far the feature’s thin side tilts.', value: (r) => r.features[k]?.thickTilt ?? 0, render: (r) => fmt(r.features[k]?.thickTilt ?? NaN, 0) },
     );
   });
   if (state.rows[0]?.auto) {
     cols.push(
-      { key: 'isup', label: 'Imp. sup', title: 'Importance-weighted support-needed area (mm² × weight)', value: (r) => r.auto?.support ?? 0, render: (r) => fmt(r.auto?.support ?? NaN) },
-      { key: 'irough', label: 'Imp. rough', title: 'Importance-weighted rough-overhang area', value: (r) => r.auto?.rough ?? 0, render: (r) => fmt(r.auto?.rough ?? NaN, 0) },
-      { key: 'tflat', label: 'Thin flat', title: 'How flat the tracked thin parts lie: weighted mean of cos²(long-axis elevation). 0 = vertical, 1 = flat.', value: (r) => r.auto?.thinFlat ?? 0, render: (r) => fmt(r.auto?.thinFlat ?? NaN, 2) },
+      { key: 'isup', label: 'Imp. support', title: 'Support area, weighted by importance.', value: (r) => r.auto?.support ?? 0, render: (r) => fmt(r.auto?.support ?? NaN) },
+      { key: 'irough', label: 'Imp. rough', title: 'Rough overhang area, weighted by importance.', value: (r) => r.auto?.rough ?? 0, render: (r) => fmt(r.auto?.rough ?? NaN, 0) },
+      { key: 'istair', label: 'Imp. stairs', title: 'Stair-stepped area, weighted by importance.', value: (r) => r.auto?.stair ?? 0, render: (r) => fmt(r.auto?.stair ?? NaN, 0) },
+      { key: 'tflat', label: 'Thin flat', title: 'How flat thin parts lie. 0 is upright and 1 is flat.', value: (r) => r.auto?.thinFlat ?? 0, render: (r) => fmt(r.auto?.thinFlat ?? NaN, 2) },
     );
   }
-  if (state.weights.mode !== 'lex') cols.push({ key: 'score', label: 'Score', value: (r) => state.score.get(r) ?? 0, render: (r) => fmt(state.score.get(r) ?? NaN, 3) });
-  cols.push({
-    key: 'cmp', label: 'A / B', value: () => 0,
-    render: (r) => `<input type="radio" name="cmpA" data-cmp="a" ${state.cmpA === r ? 'checked' : ''}/> <input type="radio" name="cmpB" data-cmp="b" ${state.cmpB === r ? 'checked' : ''}/>`,
-  });
-  return cols;
+  cols.push({ key: 'score', label: 'Score', value: (r) => state.score.get(r) ?? 0, render: (r) => fmt(state.score.get(r) ?? NaN, 3) });
+  // Auto's default view: the columns that decide its ranking. The rest are under “All columns”.
+  const extra = new Set(['rough', 'height', 'footprint', 'irough', 'istair']);
+  return state.weights.mode === 'auto' && !state.allColumns ? cols.filter((c) => !extra.has(c.key)) : cols;
 }
+
+/** “1 face”, “2 faces”: a count with its noun in the matching number. */
+function plural(n: number, one: string, many = `${one}s`): string { return `${n.toLocaleString()} ${n === 1 ? one : many}`; }
+
+const TOP_ROWS = 3;
 
 function renderTable(): void {
   const table = $<HTMLTableElement>('results');
+  if (autoPending()) {
+    table.innerHTML = '';
+    $('table-count').textContent = '';
+    $<HTMLButtonElement>('see-more').hidden = true;
+    return;
+  }
   const cols = columns();
   let rows = state.rows;
-  if ($<HTMLInputElement>('pareto-only').checked) rows = rows.filter((r) => state.pareto.get(r));
+  const starOnly = $('pareto-only').getAttribute('aria-pressed') === 'true';
+  if (starOnly) rows = rows.filter((r) => state.pareto.get(r));
   const col = cols.find((c) => c.key === state.sortKey) ?? cols[0];
   rows = [...rows].sort((a, b) => {
     const va = col.value(a), vb = col.value(b);
     const c = typeof va === 'string' ? va.localeCompare(vb as string) : (va as number) - (vb as number);
     return state.sortAsc ? c : -c;
   });
+  const total = rows.length;
+  if (!state.showAll) rows = rows.slice(0, TOP_ROWS);
+  const more = $<HTMLButtonElement>('see-more');
+  more.hidden = total <= TOP_ROWS;
+  more.textContent = state.showAll ? 'See fewer' : 'See more';
   const head = `<thead><tr>${cols.map((c) => `<th data-k="${c.key}" class="${c.cls ?? ''} ${c.key === state.sortKey ? `sorted ${state.sortAsc ? 'asc' : ''}` : ''}" title="${c.title ?? ''}">${c.label}</th>`).join('')}</tr></thead>`;
   const body = rows
     .map((r, i) => `<tr data-i="${i}" class="${r === state.selected ? 'sel' : ''} ${r.refined ? 'refined' : ''}">${cols.map((c) => `<td class="${c.cls ?? ''}">${c.render ? c.render(r) : c.value(r)}</td>`).join('')}</tr>`)
     .join('');
   table.innerHTML = head + `<tbody>${body}</tbody>`;
-  $('table-count').textContent = state.rows.length ? `${rows.length} of ${state.rows.length} rows · a dot after the tilt marks a 1° refinement row` : '';
+  $('table-count').textContent = !state.rows.length ? ''
+    : `${starOnly ? `${rows.length} of ${plural(total, '★ row')} (${state.rows.length} in all)` : `${rows.length} of ${plural(state.rows.length, 'row')}`}. A dot after the tilt marks a 1° refinement.`;
   table.querySelectorAll('th').forEach((th) =>
     th.addEventListener('click', () => {
       const k = th.dataset.k!;
-      if (k === 'cmp') return;
       if (state.sortKey === k) state.sortAsc = !state.sortAsc;
       else { state.sortKey = k; state.sortAsc = true; }
       renderTable();
@@ -877,22 +1011,108 @@ function renderTable(): void {
   );
   table.querySelectorAll('tbody tr').forEach((tr) => {
     const r = rows[+(tr as HTMLElement).dataset.i!];
-    tr.addEventListener('click', (e) => {
-      const t = e.target as HTMLElement;
-      if (t.dataset.cmp) {
-        if (t.dataset.cmp === 'a') state.cmpA = r; else state.cmpB = r;
-        $<HTMLButtonElement>('compare-btn').disabled = !(state.cmpA && state.cmpB);
-        return;
-      }
+    tr.addEventListener('click', () => {
       state.selected = r;
       table.querySelectorAll('tr.sel').forEach((x) => x.classList.remove('sel'));
       tr.classList.add('sel');
       refreshSelectedView();
     });
   });
-  $<HTMLButtonElement>('compare-btn').disabled = !(state.cmpA && state.cmpB);
 }
-$('pareto-only').addEventListener('change', renderTable);
+// Keep the sticky table header directly under the controls bar, whatever height it wraps to.
+new ResizeObserver(([e]) => {
+  $('table-wrap').style.setProperty('--tools-h', `${(e.target as HTMLElement).offsetHeight}px`);
+}).observe($('table-tools'));
+
+// Styled and titled like “★ only”: gold while on, with a tooltip that says what it shows now.
+function renderAllColsToggle(): void {
+  const el = $('all-cols');
+  el.setAttribute('aria-pressed', String(state.allColumns));
+  el.title = state.allColumns
+    ? 'Showing every column. Click to show fewer.'
+    : 'Showing the main columns. Click to show every column.';
+}
+$('all-cols').addEventListener('click', () => {
+  state.allColumns = !state.allColumns;
+  renderAllColsToggle();
+  renderTable();
+});
+renderAllColsToggle();
+
+// ---------------- settings panel ----------------
+
+// The drawer's width centers it under the title shield: twice the shield's left inset plus its width.
+const shieldEl = document.querySelector<HTMLElement>('.shield')!;
+new ResizeObserver(() => {
+  const r = shieldEl.getBoundingClientRect();
+  document.documentElement.style.setProperty('--side-w', `${Math.round(r.left * 2 + r.width)}px`);
+}).observe(shieldEl);
+
+// The old collapsed/expanded preference no longer applies.
+try { localStorage.removeItem('deli-slice.drawer'); } catch { /* storage unavailable */ }
+
+function renderStarToggle(): void {
+  const el = $('pareto-only');
+  el.title = el.getAttribute('aria-pressed') === 'true'
+    ? 'Showing only the best trade-offs. Click to show every row.'
+    : 'Showing every row. Click to show only the best trade-offs.';
+}
+$('pareto-only').addEventListener('click', () => {
+  const el = $('pareto-only');
+  el.setAttribute('aria-pressed', String(el.getAttribute('aria-pressed') !== 'true'));
+  renderStarToggle();
+  renderTable();
+});
+renderStarToggle();
+$('see-more').addEventListener('click', () => {
+  state.showAll = !state.showAll;
+  renderTable();
+});
+
+// ---------------- divider between the 3D view and the results ----------------
+
+{
+  const split = $('split');
+  const wrap = $('viewer-wrap');
+  const MIN = 160;
+  const setHeight = (h: number) => {
+    const max = (wrap.parentElement as HTMLElement).clientHeight - MIN;
+    wrap.style.flexBasis = `${Math.round(Math.max(MIN, Math.min(max, h)))}px`;
+  };
+  // While dragging, only the bar moves (a transform, so nothing re-lays out and the 3D canvas
+  // isn't resized on every move); the 3D view takes the new height on release.
+  let start = 0, startH = 0;
+  const clampedDy = (e: PointerEvent) => {
+    const max = (wrap.parentElement as HTMLElement).clientHeight - MIN;
+    return Math.max(MIN, Math.min(max, startH + e.clientY - start)) - startH;
+  };
+  split.addEventListener('pointerdown', (e) => {
+    start = e.clientY;
+    startH = wrap.getBoundingClientRect().height;
+    split.setPointerCapture(e.pointerId);
+    split.classList.add('dragging');
+  });
+  split.addEventListener('pointermove', (e) => {
+    if (split.hasPointerCapture(e.pointerId)) split.style.transform = `translateY(${clampedDy(e)}px)`;
+  });
+  const end = (e: PointerEvent, apply: boolean) => {
+    if (!split.hasPointerCapture(e.pointerId)) return;
+    split.releasePointerCapture(e.pointerId);
+    split.classList.remove('dragging');
+    split.style.transform = '';
+    if (apply) setHeight(startH + clampedDy(e));
+  };
+  split.addEventListener('pointerup', (e) => end(e, true));
+  split.addEventListener('pointercancel', (e) => end(e, false));
+  split.addEventListener('keydown', (e) => {
+    const step = e.shiftKey ? 80 : 20;
+    if (e.key === 'ArrowUp') setHeight(wrap.getBoundingClientRect().height - step);
+    else if (e.key === 'ArrowDown') setHeight(wrap.getBoundingClientRect().height + step);
+    else return;
+    e.preventDefault();
+  });
+  split.addEventListener('dblclick', () => { wrap.style.flexBasis = ''; });
+}
 
 // ---------------- selected orientation ----------------
 
@@ -942,11 +1162,11 @@ function renderLegend(): void {
     const g = [1, 2, 3, 4].map((w) => importanceColor(w).map((c) => Math.round(c * 255)).join(','));
     host.innerHTML = state.geo.importance
       ? `<span>importance 1×</span><i class="grad" style="background: linear-gradient(90deg, ${g.map((c) => `rgb(${c})`).join(', ')})"></i><span>4× (thin or finely detailed)</span>`
-      : '<span>Importance appears after the thickness pass.</span>';
+      : '<span>Importance appears after part analysis.</span>';
   } else if (state.overlay === 'segments') {
-    host.innerHTML = state.geo.seg ? '<span>One color per segment (thickness-based)</span>' : '<span>Segments appear after the thickness pass.</span>';
+    host.innerHTML = state.geo.seg ? '<span>One color per segment (thickness-based)</span>' : '<span>Segments appear after part analysis.</span>';
   } else {
-    host.innerHTML = '<span><i style="background: #db2424"></i>support needed</span><span><i style="background: #fa941f"></i>rough overhang</span><span><i style="background: #b8b8bd"></i>fine</span>';
+    host.innerHTML = '<span><i style="background: #db2424"></i>Needs support</span><span><i style="background: #fa941f"></i>Rough overhang</span><span><i style="background: #b8b8bd"></i>Fine</span>';
   }
 }
 
@@ -995,42 +1215,77 @@ function refreshColors(): void {
 function refreshSelectedView(): void {
   const m = state.model;
   if (!m) return;
-  viewer.setOrientation(state.unrotated ? null : state.selected?.u ?? null);
+  viewer.setOrientation(state.selected?.u ?? null);
   refreshColors();
   renderSelected();
+}
+
+/** Auto's loading state, in the panel that otherwise shows the selected orientation. */
+function renderPending(): void {
+  const waiting = !state.geo.importance;
+  const host = $('selected');
+  // Build the spinner once and then change only the text: replacing it on every progress
+  // update restarts its animation, which makes it jitter.
+  let box = host.querySelector<HTMLElement>('.pending');
+  if (!box) {
+    host.innerHTML = '<div class="pending" role="status"><span class="spinner" aria-hidden="true"></span><div><b></b><div class="muted small"></div></div></div>';
+    box = host.querySelector<HTMLElement>('.pending')!;
+  }
+  box.querySelector('b')!.textContent = waiting ? 'Analyzing parts' : 'Ranking orientations';
+  box.querySelector('.muted')!.textContent = waiting
+    ? `Automatic ranking starts when part analysis finishes. ${$('geo-status').textContent}`
+    : 'Sweeping orientations for automatic ranking.';
 }
 
 function renderSelected(): void {
   const host = $('selected');
   const r = state.selected;
   const m = state.model;
+  if (m && autoPending()) { renderPending(); return; }
   if (!r || !m) { host.innerHTML = '<span class="muted">Load a model to analyze.</span>'; return; }
   const lean = describeLean(r.u, state.labels);
   const ang = slicerWorldAngles(r.u);
-  const feats = state.rowSlots
-    .map((s, k) => {
-      const f = r.features[k];
-      return f ? `<span><b>${state.features[s].name}</b>: support ${fmt(f.support)} · rough ${fmt(f.rough)} mm² · long axis ${fmt(f.longElev, 0)}° · thickness axis ${fmt(f.thickTilt, 0)}°</span>` : '';
-    })
-    .join('');
+  // One row per metric: [label, value HTML, optional tooltip].
+  const rowsHtml: [string, string, string?][] = [
+    ['Orientation', `Tilt ${r.tilt}°, azimuth ${r.az}°`],
+    ['Top tips', `${lean.words} <span class="muted">(${lean.axes})</span>`],
+    ['Support needed', `${fmt(r.support)} mm²`],
+    ['Rough overhang', `${fmt(r.rough)} mm²`],
+  ];
+  if (r.auto) {
+    rowsHtml.push(
+      ['Support on important faces', fmt(r.auto.support)],
+      ['Rough overhang on important faces', fmt(r.auto.rough, 0)],
+      ['Stair-stepping on important faces', fmt(r.auto.stair, 0)],
+      ['Thin parts lying flat', `${fmt(r.auto.thinFlat, 2)}${r.auto.partElev.length ? ` <span class="muted">(long axes at ${r.auto.partElev.map((e) => `${e.toFixed(0)}°`).join(', ')})</span>` : ''}`, '0 is upright and 1 is flat.'],
+    );
+  }
+  rowsHtml.push(
+    ['Footprint', `${fmt(r.footprint)} mm²`, 'Flat contact area with the bed.'],
+    [state.settings.baseMode === 'keep' ? 'Bed contact' : 'Bed contact (figure only)', '<span id="contact-line"></span>'],
+    ['Build height', `${fmt(r.height)} mm`],
+  );
+  state.rowSlots.forEach((s, k) => {
+    const f = r.features[k];
+    if (f) rowsHtml.push([`“${state.features[s].name}”`, `support ${fmt(f.support)} mm² · rough ${fmt(f.rough)} mm² · long axis ${fmt(f.longElev, 0)}° · thickness axis ${fmt(f.thickTilt, 0)}°`]);
+  });
+  rowsHtml.push(['Up vector', `<span class="muted">${vecStr(r.u)}</span>`]);
+  const metricsTable = `<table class="kv">${rowsHtml.map(([k, v, t]) => `<tr${t ? ` title="${t}"` : ''}><th>${k}</th><td>${v}</td></tr>`).join('')}</table>`;
   host.innerHTML = `
-    <div>
-      <div><b>Tilt ${r.tilt}°, azimuth ${r.az}°</b> — top tips ${lean.words} <span class="muted">(${lean.axes})</span></div>
-      <div class="metrics"><span>Support needed <b>${fmt(r.support)}</b> mm²</span><span>Rough overhang <b>${fmt(r.rough)}</b> mm²</span><span>Build height <b>${fmt(r.height)}</b> mm</span>
-      <span class="muted">up vector ${vecStr(r.u)}</span></div>
-      <div class="metrics">${feats}</div>
-      ${r.auto ? `<div class="metrics"><span>Important-surface support <b>${fmt(r.auto.support)}</b></span><span>rough <b>${fmt(r.auto.rough, 0)}</b></span><span>thin parts lying flat <b>${fmt(r.auto.thinFlat, 2)}</b>${r.auto.partElev.length ? ` <span class="muted">(long-axis elevation ${r.auto.partElev.map((e) => `${e.toFixed(0)}°`).join(', ')})</span>` : ''}</span></div>` : ''}
-      <div id="contact-line" class="small"></div>
+    <div class="slicer">
+      <b>PrusaSlicer 2.9 / OrcaSlicer 2.5:</b> import the original file and set coordinates to “World”.
+      Under “Rotate”, enter <b>X = ${ang.x.toFixed(2)}°</b> and press Enter, then <b>Y = ${ang.y.toFixed(2)}°</b> and press Enter.
+      Order matters, and Z is free. Verified against both slicers’ source.
+      <div class="slicer-note">Then turn on supports. In PrusaSlicer, open “Paint-on supports” and click “Automatic painting”: it adds enforcers where the print could lift off the bed or tip over. OrcaSlicer has no automatic painting, so paint enforcers near the base by hand.</div>
     </div>
     <div style="display:flex; gap:6px; align-items:start">
       <button id="exp-stl">Export STL</button><button id="exp-3mf">Export 3MF</button>
     </div>
-    <div class="slicer">
-      <b>PrusaSlicer 2.9 / OrcaSlicer 2.5:</b> import the original file, select the object, set coordinates to <b>World</b>,
-      type Rotate <b>X = ${ang.x.toFixed(2)}°</b> and press Enter, then Rotate <b>Y = ${ang.y.toFixed(2)}°</b> and press Enter (order matters; rotation about Z is free).
-      Both slicers apply each typed value as a relative right-handed rotation about the world axis (verified in source: PrusaSlicer version_2.9.7, OrcaSlicer v2.5.3).
-      Not verified for PrusaSlicer 3.0 alphas or other versions — use the exported file there.
-    </div>`;
+    <details id="sel-metrics" class="sel-metrics"${state.showMetrics ? ' open' : ''}>
+      <summary>See metrics</summary>
+      ${metricsTable}
+    </details>`;
+  $('sel-metrics').addEventListener('toggle', (e) => { state.showMetrics = (e.target as HTMLDetailsElement).open; });
   ($('exp-stl') as HTMLButtonElement).onclick = () => exportRow(r, 'stl');
   ($('exp-3mf') as HTMLButtonElement).onclick = () => exportRow(r, '3mf');
   // Base contact (keep mode) or figure contact (cut mode).
@@ -1039,12 +1294,11 @@ function renderSelected(): void {
   let filter: Uint8Array | null = null;
   if (!keep) { filter = new Uint8Array(bm.length); for (let i = 0; i < bm.length; i++) filter[i] = bm[i] ? 0 : 1; }
   const c = bedContact(m.im.vertices, m.im.indices, m.fd, r.u, filter);
-  const what = keep ? 'Base on the bed' : 'Figure (base removed) on the bed';
-  const desc = c.kind === 'face' ? `flat contact, ${fmt(c.area)} mm² (span ${fmt(c.span)} mm)`
-    : c.kind === 'edge' ? `touches only along an edge/arc about ${fmt(c.span)} mm long — no flat contact`
-    : c.kind === 'point' ? 'touches at a point — no flat contact' : 'no contact';
-  $('contact-line').textContent = `${what}: ${desc}.`;
-  $('base-contact').textContent = keep ? `${desc}.` : '';
+  const desc = c.kind === 'face' ? `${fmt(c.area)} mm² flat, ${fmt(c.span)} mm across`
+    : c.kind === 'edge' ? `a ${fmt(c.span)} mm edge, no flat area`
+    : c.kind === 'point' ? 'a single point, no flat area' : 'none';
+  $('contact-line').textContent = desc[0].toUpperCase() + desc.slice(1);
+  $('base-contact').textContent = keep ? `${desc[0].toUpperCase()}${desc.slice(1)}.` : '';
 }
 
 function download(data: BlobPart, name: string, type: string): void {
@@ -1070,11 +1324,6 @@ function exportRow(r: OrientationResult, kind: 'stl' | '3mf'): void {
 
 // ---------------- toolbar ----------------
 
-$<HTMLInputElement>('tb-unrotated').addEventListener('change', (e) => {
-  state.unrotated = (e.target as HTMLInputElement).checked;
-  refreshSelectedView();
-});
-$<HTMLInputElement>('tb-below').addEventListener('change', (e) => viewer.setBelowView((e.target as HTMLInputElement).checked));
 $<HTMLInputElement>('tb-features').addEventListener('change', (e) => {
   state.showFeatures = (e.target as HTMLInputElement).checked;
   refreshColors();
@@ -1085,43 +1334,17 @@ $<HTMLSelectElement>('tb-overlay').addEventListener('change', (e) => {
   refreshColors();
 });
 
-// ---------------- comparison ----------------
+// ---------------- theme switch ----------------
 
-let cmpViewers: [Viewer, Viewer] | null = null;
-
-function openCompare(): void {
-  const m = state.model;
-  const a = state.cmpA, b = state.cmpB;
-  if (!m || !a || !b) return;
-  $('compare').hidden = false;
-  if (!cmpViewers) cmpViewers = [new Viewer($('cmp-a')), new Viewer($('cmp-b'))];
-  const bm = currentBaseMask();
-  [a, b].forEach((r, i) => {
-    const v = cmpViewers![i];
-    v.setModel({ positions: m.positions, fd: m.fd, vertices: m.im.vertices }, bm, true);
-    v.setBaseCut(state.settings.baseMode === 'cut');
-    v.setOrientation(r.u);
-    v.setColors(classifyFaces(m.fd, m.im.vertices, m.im.indices, state.settings, r.u), state.showFeatures ? state.featureBits : null, state.features.map((f) => f.faces > 0));
-    $(i === 0 ? 'cmp-a-title' : 'cmp-b-title').textContent = `${i === 0 ? 'A' : 'B'}: tilt ${r.tilt}°, az ${r.az}° — ${describeLean(r.u, state.labels).words}`;
-  });
-  const rowsSpec: [string, (r: OrientationResult) => number, number][] = [
-    ['Support needed (mm²)', (r) => r.support, 1],
-    ['Rough overhang (mm²)', (r) => r.rough, 1],
-    ['Build height (mm)', (r) => r.height, 1],
-  ];
-  if (a.auto && b.auto) {
-    rowsSpec.push(['Important-surface support', (r) => r.auto!.support, 1], ['Important-surface rough', (r) => r.auto!.rough, 0], ['Thin parts lying flat (0–1)', (r) => r.auto!.thinFlat, 2]);
-  }
-  state.rowSlots.forEach((s, k) => {
-    const n = state.features[s].name;
-    rowsSpec.push([`${n} support (mm²)`, (r) => r.features[k].support, 1], [`${n} rough (mm²)`, (r) => r.features[k].rough, 1], [`${n} long-axis elevation (°)`, (r) => r.features[k].longElev, 0], [`${n} thickness-axis tilt (°)`, (r) => r.features[k].thickTilt, 0]);
-  });
-  $('cmp-table').innerHTML = `<thead><tr><th style="text-align:left">Metric</th><th>A</th><th>B</th><th>B − A</th></tr></thead><tbody>${rowsSpec
-    .map(([n, f, d]) => `<tr><td style="text-align:left">${n}</td><td>${fmt(f(a), d)}</td><td>${fmt(f(b), d)}</td><td>${(f(b) - f(a) >= 0 ? '+' : '') + fmt(f(b) - f(a), d)}</td></tr>`)
-    .join('')}</tbody>`;
+function renderThemeSwitch(): void {
+  const el = $<HTMLButtonElement>('theme-switch');
+  const dark = effectiveTheme() === 'dark';
+  el.setAttribute('aria-checked', String(dark));
+  el.title = `Switch to ${dark ? 'light' : 'dark'} mode`;
 }
-$('compare-btn').addEventListener('click', openCompare);
-$('compare-close').addEventListener('click', () => { $('compare').hidden = true; });
+$('theme-switch').addEventListener('click', toggleTheme);
+onThemeChange(renderThemeSwitch);
+renderThemeSwitch();
 
 // ---------------- init ----------------
 
@@ -1130,4 +1353,5 @@ renderWeights();
 renderSelected();
 renderLegend();
 labelsChanged();
+setupInfo();
 (window as unknown as { deliSlice: unknown }).deliSlice = { state };

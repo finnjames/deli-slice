@@ -76,7 +76,7 @@ describe('auto metrics', () => {
   });
 
   it('auto ranking prefers standing the thin part up when other metrics tie', () => {
-    const w: Weights = { ...DEFAULT_WEIGHTS, mode: 'auto', autoSupport: 0, autoRough: 0, autoThin: 1 };
+    const w: Weights = { ...DEFAULT_WEIGHTS, mode: 'auto', autoSupport: 0, autoRough: 0, autoThin: 1, autoFootprint: 0 };
     const rows = [evaluate(p, 0, 0), evaluate(p, 30, 0), evaluate(p, 60, 0)];
     expect(rank(rows, w)[0].tilt).toBe(60);
     const s = scores(rows, w);

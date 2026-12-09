@@ -2,6 +2,7 @@
 
 import type { FaceData, Vec3 } from './mesh';
 import { upVector } from './orient';
+import { buildFootprintIndex, footprintArea, type FootprintIndex } from './footprint';
 
 export type BaseMode = 'cut' | 'keep';
 
@@ -23,16 +24,22 @@ export interface Settings {
   baseTop: number | null;
   supportDeg: number;
   roughDeg: number;
+  /** Upward faces flatter than this (degrees from horizontal) count as stair-stepped. */
+  stairDeg: number;
   /** Faces whose centroid is within this height of the lowest point are ignored. */
   bedExclusion: number;
+  /** Footprint is the cross-section this far (mm) above the lowest point of the whole mesh. */
+  footprintTrim: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
   baseMode: 'cut',
   baseTop: null,
-  supportDeg: 20,
+  supportDeg: 15,
   roughDeg: 45,
+  stairDeg: 20,
   bedExclusion: 0.3,
+  footprintTrim: 0.5,
 };
 
 export interface FeatureMetrics {
@@ -50,6 +57,13 @@ export interface AutoMetrics {
   support: number;
   /** Σ importance × area over rough-overhang faces. */
   rough: number;
+  /**
+   * Stair-stepping: Σ importance × area over upward faces flatter than stairDeg, base always
+   * excluded. There each layer's step is at least 1 / tan(stairDeg) ≈ 3 layer heights wide, wide
+   * enough to show as rings. Faces within 1° of flat are skipped: they print as one clean top
+   * layer. Layer height only scales the effect, so it doesn't change the ranking.
+   */
+  stair: number;
   /** Σ part weight × cos²(long-axis elevation): 1 = every tracked thin part lies flat, 0 = all vertical. */
   thinFlat: number;
   /** Long-axis elevation of each tracked part, degrees. */
@@ -63,6 +77,8 @@ export interface OrientationResult {
   support: number;
   rough: number;
   height: number;
+  /** Flat area (mm²) left on the bed if the whole mesh, base included, is trimmed flat by footprintTrim. */
+  footprint: number;
   features: FeatureMetrics[];
   refined: boolean;
   auto: AutoMetrics | null;
@@ -88,10 +104,15 @@ export interface Prepared {
   features: FeatureAxes[];
   /** Importance per candidate face (null when no auto input). */
   imp: Float32Array | null;
+  /** Importance for stair-stepping: as imp, but 0 on base faces even when the base is kept. */
+  stairImp: Float32Array | null;
   autoParts: { long: Vec3; weight: number }[];
+  footprint: FootprintIndex;
 }
 
 const D2R = Math.PI / 180;
+/** Up-facing faces within 1° of flat print as a single top layer, with no steps. */
+const FLAT_COS = Math.cos(1 * D2R);
 
 /**
  * Select the faces and vertices a sweep needs. `featureBits[i]` has bit k set if face i
@@ -110,15 +131,19 @@ export function prepare(
   const useBase = settings.baseMode === 'keep' || settings.baseTop === null;
   const top = settings.baseTop ?? -Infinity;
   const isBase = (i: number) => !useBase && fd.cz[i] <= top;
+  // Stair-stepping ignores the base in both modes.
+  const isGeomBase = (i: number) => settings.baseTop !== null && fd.cz[i] <= top;
   // A face can be a rough overhang for some u within maxTilt of +Z only if the angle
   // between its normal and -Z is below rough + maxTilt.
   const limit = Math.min(180, settings.roughDeg + maxTiltDeg + 1) * D2R;
   const nzMax = -Math.cos(limit); // n·(-z) > cos(limit)  <=>  nz < -cos(limit)
+  const nzStair = Math.cos(Math.min(180, settings.stairDeg + maxTiltDeg + 1) * D2R);
   let n = 0;
   const keep = new Uint8Array(fd.count);
   for (let i = 0; i < fd.count; i++) {
     if (isBase(i) || fd.area[i] === 0) continue;
-    if (fd.nz[i] < nzMax) { keep[i] = 1; n++; }
+    // Stair-stepping (auto only) needs upward faces that can be within stairDeg of flat.
+    if (fd.nz[i] < nzMax || (auto && fd.nz[i] > nzStair)) { keep[i] = 1; n++; }
   }
   const p: Prepared = {
     settings, maxTiltDeg, n,
@@ -128,7 +153,9 @@ export function prepare(
     vx: new Float32Array(0), vy: new Float32Array(0), vz: new Float32Array(0),
     features,
     imp: auto ? new Float32Array(n) : null,
+    stairImp: auto ? new Float32Array(n) : null,
     autoParts: auto?.parts ?? [],
+    footprint: buildFootprintIndex(vertices, indices),
   };
   let j = 0;
   for (let i = 0; i < fd.count; i++) {
@@ -137,6 +164,7 @@ export function prepare(
     p.cx[j] = fd.cx[i]; p.cy[j] = fd.cy[i]; p.cz[j] = fd.cz[i];
     p.area[j] = fd.area[i]; p.feat[j] = featureBits[i] ?? 0;
     if (p.imp && auto) p.imp[j] = auto.weight[i];
+    if (p.stairImp && auto) p.stairImp[j] = isGeomBase(i) ? 0 : auto.weight[i];
     j++;
   }
   // Vertices of included (non-base) faces.
@@ -173,18 +201,25 @@ export function evaluate(p: Prepared, tilt: number, az: number, refined = false)
   const cut = lo + p.settings.bedExclusion;
   const cs = Math.cos(p.settings.supportDeg * D2R);
   const cr = Math.cos(p.settings.roughDeg * D2R);
-  let support = 0, rough = 0, wSupport = 0, wRough = 0;
-  const imp = p.imp;
+  const cst = Math.cos(p.settings.stairDeg * D2R);
+  let support = 0, rough = 0, wSupport = 0, wRough = 0, wStair = 0;
+  const imp = p.imp, stairImp = p.stairImp;
   const nf = p.features.length;
   const fs = [0, 0, 0], fr = [0, 0, 0];
   const { nx, ny, nz, cx, cy, cz, area, feat } = p;
   for (let i = 0; i < p.n; i++) {
     // theta = arccos(-n·u) is the face's slope from horizontal; it is a downward face
     // when n·u < 0. theta < T  <=>  -n·u > cos T.
-    const m = -(nx[i] * ux + ny[i] * uy + nz[i] * uz);
-    if (m <= 0 || m <= cr) continue;
+    const d = nx[i] * ux + ny[i] * uy + nz[i] * uz;
+    const m = -d;
+    const roughFace = m > 0 && m > cr;
+    if (!roughFace && !(stairImp && d > cst)) continue;
     if (cx[i] * ux + cy[i] * uy + cz[i] * uz <= cut) continue;
     const a = area[i];
+    if (!roughFace) {
+      if (stairImp && d > cst && d < FLAT_COS) wStair += a * stairImp[i];
+      continue;
+    }
     rough += a;
     const sup = m > cs;
     if (sup) support += a;
@@ -217,9 +252,10 @@ export function evaluate(p: Prepared, tilt: number, az: number, refined = false)
       thinFlat += ap.weight * (1 - s * s); // cos² of elevation
       return Math.asin(s) / D2R;
     });
-    auto = { support: wSupport, rough: wRough, thinFlat, partElev };
+    auto = { support: wSupport, rough: wRough, stair: wStair, thinFlat, partElev };
   }
-  return { tilt, az, u, support, rough, height: hi - lo, features, refined, auto };
+  const footprint = footprintArea(p.footprint, u, p.settings.footprintTrim);
+  return { tilt, az, u, support, rough, height: hi - lo, footprint, features, refined, auto };
 }
 
 /** Per-face class for display: 0 fine, 1 rough overhang, 2 support needed, 3 base (excluded). */
@@ -261,11 +297,10 @@ export function classifyFaces(
 
 export interface Weights {
   /**
-   * 'lex' = support-needed area, then rough overhang. 'weighted' = normalised sum of the
-   * plain metrics. 'auto' = normalised sum of importance-weighted support, importance-
+   * 'weighted' = normalised sum of the plain metrics and per-feature metrics. 'auto' = normalised sum of importance-weighted support, importance-
    * weighted rough overhang, and how flat the detected thin parts lie.
    */
-  mode: 'lex' | 'weighted' | 'auto';
+  mode: 'weighted' | 'auto';
   support: number;
   rough: number;
   height: number;
@@ -276,11 +311,17 @@ export interface Weights {
   /** Auto mode weights. */
   autoSupport: number;
   autoRough: number;
+  /** Auto mode: weight on importance-weighted stair-stepping. */
+  autoStair: number;
   autoThin: number;
+  /** Auto mode: weight on the footprint shortfall, max(0, 1 − footprint / footprintMin). */
+  autoFootprint: number;
+  /** Footprint (mm²) at or above which there is no penalty. */
+  footprintMin: number;
 }
 
 export const DEFAULT_WEIGHTS: Weights = {
-  mode: 'lex',
+  mode: 'auto',
   support: 1,
   rough: 0.5,
   height: 0,
@@ -288,17 +329,23 @@ export const DEFAULT_WEIGHTS: Weights = {
   featureSupport: [0, 0, 0],
   autoSupport: 1,
   autoRough: 0.5,
+  autoStair: 0.5,
   autoThin: 1,
+  autoFootprint: 1,
+  footprintMin: 10,
 };
+
+/** 0 when the footprint reaches the minimum, rising linearly to 1 at no flat contact. */
+/** Auto's ★: metric differences under this fraction of the metric's spread count as ties. */
+export const PARETO_TIE_STEP = 0.05;
+
+export function footprintShortfall(footprint: number, min: number): number {
+  return min > 0 ? Math.max(0, 1 - footprint / min) : 0;
+}
 
 /** Weighted score (lower is better); metrics are min-max normalised across `rows`. */
 export function scores(rows: OrientationResult[], w: Weights): number[] {
   if (rows.length === 0) return [];
-  if (w.mode === 'lex') {
-    // Encode lexicographic order into a single number for display and sorting.
-    const maxR = Math.max(...rows.map((r) => r.rough), 1);
-    return rows.map((r) => r.support + (r.rough / maxR) * 1e-3);
-  }
   const range = (vals: number[]) => {
     const lo = Math.min(...vals), hi = Math.max(...vals);
     return (v: number) => (hi > lo ? (v - lo) / (hi - lo) : 0);
@@ -307,8 +354,10 @@ export function scores(rows: OrientationResult[], w: Weights): number[] {
     if (!rows.every((r) => r.auto)) return rows.map((r) => r.support); // no importance yet
     const as = range(rows.map((r) => r.auto!.support));
     const ar = range(rows.map((r) => r.auto!.rough));
+    const at = range(rows.map((r) => r.auto!.stair));
     // thinFlat is already 0..1 and comparable across models; don't stretch tiny differences.
-    return rows.map((r) => w.autoSupport * as(r.auto!.support) + w.autoRough * ar(r.auto!.rough) + w.autoThin * r.auto!.thinFlat);
+    // The shortfall is also already 0..1, against an absolute minimum area.
+    return rows.map((r) => w.autoSupport * as(r.auto!.support) + w.autoRough * ar(r.auto!.rough) + w.autoStair * at(r.auto!.stair) + w.autoThin * r.auto!.thinFlat + w.autoFootprint * footprintShortfall(r.footprint, w.footprintMin));
   }
   const ns = range(rows.map((r) => r.support));
   const nr = range(rows.map((r) => r.rough));
@@ -323,12 +372,7 @@ export function scores(rows: OrientationResult[], w: Weights): number[] {
   });
 }
 
-export function compareLex(a: OrientationResult, b: OrientationResult): number {
-  return a.support - b.support || a.rough - b.rough;
-}
-
 export function rank(rows: OrientationResult[], w: Weights): OrientationResult[] {
-  if (w.mode === 'lex') return [...rows].sort(compareLex);
   const s = scores(rows, w);
   return rows.map((r, i) => [r, s[i]] as const).sort((a, b) => a[1] - b[1]).map((x) => x[0]);
 }
@@ -336,14 +380,32 @@ export function rank(rows: OrientationResult[], w: Weights): OrientationResult[]
 /**
  * Pareto front. Default: minimise support and rough, maximise each feature's long-axis
  * elevation. Auto mode (when rows carry auto metrics): minimise importance-weighted support,
- * importance-weighted rough, and thin-part flatness.
+ * importance-weighted rough, importance-weighted stair-stepping, thin-part flatness, and footprint shortfall. Using the shortfall
+ * rather than raw footprint means footprint above the minimum is not a trade-off.
+ *
+ * Near-ties (Auto): Auto's continuous metrics vary smoothly with angle, so almost every row is
+ * slightly better than the rest at something and the exact front is most rows. So, in score
+ * order, a front row is kept only if no row already kept is within `tieStep` × the metric's
+ * spread of it, or better, on every metric. The top-scoring row is always kept.
  */
-export function paretoFront(rows: OrientationResult[], mode: Weights['mode'] = 'lex'): boolean[] {
-  const auto = mode === 'auto' && rows.length > 0 && rows.every((r) => r.auto);
-  const obj = rows.map((r) => (auto ? [r.auto!.support, r.auto!.rough, r.auto!.thinFlat] : [r.support, r.rough, ...r.features.map((f) => -f.longElev)]));
-  return obj.map((a, i) =>
+export function paretoFront(rows: OrientationResult[], w: Weights, tieStep = w.mode === 'auto' ? PARETO_TIE_STEP : 0): boolean[] {
+  const auto = w.mode === 'auto' && rows.length > 0 && rows.every((r) => r.auto);
+  const obj = rows.map((r) => (auto ? [r.auto!.support, r.auto!.rough, r.auto!.stair, r.auto!.thinFlat, footprintShortfall(r.footprint, w.footprintMin)] : [r.support, r.rough, ...r.features.map((f) => -f.longElev)]));
+  const front = obj.map((a, i) =>
     !obj.some((b, j) => j !== i && b.every((x, k) => x <= a[k] + 1e-9) && b.some((x, k) => x < a[k] - 1e-9)),
   );
+  if (!auto || !(tieStep > 0)) return front;
+  const eps = obj[0].map((_, k) => tieStep * (Math.max(...obj.map((o) => o[k])) - Math.min(...obj.map((o) => o[k]))));
+  const s = scores(rows, w);
+  const order = rows.map((_, i) => i).filter((i) => front[i]).sort((a, b) => s[a] - s[b]);
+  const kept: number[] = [];
+  const out = rows.map(() => false);
+  for (const i of order) {
+    if (kept.some((j) => obj[j].every((x, k) => x <= obj[i][k] + eps[k]))) continue;
+    kept.push(i);
+    out[i] = true;
+  }
+  return out;
 }
 
 // ---------- sweep ----------
