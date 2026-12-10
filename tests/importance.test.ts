@@ -6,7 +6,8 @@ import { buildAdjacency } from '../src/core/adjacency';
 import { computeThickness, smoothThickness } from '../src/core/thickness';
 import { detectThinParts } from '../src/core/parts';
 import { curvature, computeImportance } from '../src/core/importance';
-import { prepare, evaluate, rank, scores, DEFAULT_SETTINGS, DEFAULT_WEIGHTS, type Weights } from '../src/core/analysis';
+import { prepare, evaluate, DEFAULT_SETTINGS, type MeshData } from '../src/core/analysis';
+import { rank, scores, DEFAULT_WEIGHTS, THIN_PRICE, type Weights } from '../src/core/score';
 
 // A 10 mm cube and, separately, a 30 × 4 × 0.8 mm plate (a stand-in for a blade).
 const pos = soup(gridBox([0, 0, 0], [10, 10, 10], 1), gridBox([20, 0, 0], [50, 4, 0.8], 0.5));
@@ -43,13 +44,24 @@ describe('importance', () => {
     }
     expect(plateTop).toBeGreaterThan(0.9);
     expect(cubeTop).toBe(0);
-    for (let i = 0; i < fd.count; i++) expect(imp.weight[i]).toBeGreaterThan(0.999);
+  });
+
+  it('counts faces that point down at half weight: they are rarely seen', () => {
+    const cube = (pick: (i: number) => boolean) => Array.from({ length: fd.count }, (_, i) => i).filter((i) => fd.cx[i] < 15 && pick(i));
+    const interior = (i: number) => fd.cx[i] > 3 && fd.cx[i] < 7 && fd.cy[i] > 3 && fd.cy[i] < 7;
+    for (const i of cube((i) => interior(i) && fd.nz[i] > 0.99)) expect(imp.weight[i]).toBeCloseTo(1, 6);
+    for (const i of cube((i) => interior(i) && fd.nz[i] < -0.99)) expect(imp.weight[i]).toBeCloseTo(0.5, 6);
+    for (const i of cube((i) => Math.abs(fd.nz[i]) < 0.01)) expect(imp.view[i]).toBe(1);
+    for (let i = 0; i < fd.count; i++) expect(imp.weight[i]).toBeGreaterThanOrEqual(0.5 - 1e-6);
   });
 
   it('tracks the elongated plate as a thin part along X', () => {
     expect(imp.parts.length).toBeGreaterThan(0);
     expect(Math.abs(imp.parts[0].long[0])).toBeGreaterThan(0.99);
-    expect(imp.parts.reduce((s, p) => s + p.weight, 0)).toBeCloseTo(1, 6);
+    expect(imp.parts.reduce((s, p) => s + p.share, 0)).toBeCloseTo(1, 6);
+    // Its importance-weighted area: the plate is thin all over, so above its plain area.
+    const plain = imp.parts[0].faces.reduce((s, f) => s + fd.area[f], 0);
+    expect(imp.parts[0].area).toBeGreaterThan(plain);
   });
 });
 
@@ -58,8 +70,9 @@ describe('auto metrics', () => {
   const f2 = computeFaceData(plateOnly);
   const i2 = indexMesh(plateOnly);
   const twice = new Float32Array(f2.count).fill(2);
-  const auto = { weight: twice, parts: [{ long: [1, 0, 0] as [number, number, number], weight: 1 }] };
-  const p = prepare(f2, i2.vertices, i2.indices, new Uint8Array(f2.count), [], DEFAULT_SETTINGS, 61, auto);
+  const auto = { weight: twice, parts: [{ long: [1, 0, 0] as [number, number, number], area: 50 }] };
+  const mesh: MeshData = { fd: f2, vertices: i2.vertices, indices: i2.indices };
+  const p = prepare(mesh, { settings: DEFAULT_SETTINGS, auto });
 
   it('weighted areas are importance × area', () => {
     const r = evaluate(p, 20, 90);
@@ -71,23 +84,25 @@ describe('auto metrics', () => {
     expect(evaluate(p, 0, 0).auto!.thinFlat).toBeCloseTo(1, 6);
     expect(evaluate(p, 60, 0).auto!.thinFlat).toBeCloseTo(0.25, 6);
     expect(evaluate(p, 60, 0).auto!.partElev[0]).toBeCloseTo(60, 6);
+    expect(evaluate(p, 60, 0).auto!.thin).toBeCloseTo(50 * 0.25, 6); // its area × cos²
     // Tilting about the part's own axis leaves it flat.
     expect(evaluate(p, 60, 90).auto!.thinFlat).toBeCloseTo(1, 6);
   });
 
   it('auto ranking prefers standing the thin part up when other metrics tie', () => {
-    const w: Weights = { ...DEFAULT_WEIGHTS, mode: 'auto', autoSupport: 0, autoRough: 0, autoThin: 1, autoFootprint: 0 };
+    const w: Weights = { ...DEFAULT_WEIGHTS, terms: { support: 0, islands: 0, rough: 0, stair: 0, thin: 1, footprint: 0, height: 0 } };
     const rows = [evaluate(p, 0, 0), evaluate(p, 30, 0), evaluate(p, 60, 0)];
     expect(rank(rows, w)[0].tilt).toBe(60);
     const s = scores(rows, w);
     expect(s[0]).toBeGreaterThan(s[1]);
     expect(s[1]).toBeGreaterThan(s[2]);
+    expect(s[0]).toBeCloseTo((100 * THIN_PRICE * 50) / rows[0].auto!.surface, 6);
   });
 
   it('without importance, auto mode falls back to support area', () => {
-    const plain = prepare(f2, i2.vertices, i2.indices, new Uint8Array(f2.count), [], DEFAULT_SETTINGS);
+    const plain = prepare(mesh, { settings: DEFAULT_SETTINGS });
     const rows = [evaluate(plain, 0, 0), evaluate(plain, 30, 0)];
     expect(rows[0].auto).toBeNull();
-    expect(scores(rows, { ...DEFAULT_WEIGHTS, mode: 'auto' })).toEqual(rows.map((r) => r.support));
+    expect(scores(rows, DEFAULT_WEIGHTS)).toEqual(rows.map((r) => r.support));
   });
 });

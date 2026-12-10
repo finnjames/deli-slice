@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { box, soup } from './helpers';
 import { computeFaceData, indexMesh, signedVolume, bbox } from '../src/core/mesh';
-import { prepare, evaluate, DEFAULT_SETTINGS, classifyFaces, paretoFront, rank, scores, DEFAULT_WEIGHTS, sweep, type Settings, type OrientationResult } from '../src/core/analysis';
+import { prepare, evaluate, DEFAULT_SETTINGS, DEFAULT_SWEEP, classifyFaces, sweep, sweepSteps, type Settings, type OrientationResult, type AutoMetrics } from '../src/core/analysis';
+import { paretoFront, rank, scores, breakdown, DEFAULT_WEIGHTS, ROUGH_PRICE, STAIR_PRICE, ISLAND_PRICE, THIN_PRICE, HEIGHT_SHARE, FEATURE_SUPPORT_PRICE, type Weights } from '../src/core/score';
 import { detectBase, bedContact } from '../src/core/base';
 import { featureAxes, selectBox } from '../src/core/features';
 import { upVector } from '../src/core/orient';
@@ -11,7 +12,7 @@ function setup(pos: Float32Array, settings: Partial<Settings> = {}, bits?: Uint8
   const im = indexMesh(pos);
   const fb = bits ?? new Uint8Array(fd.count);
   const s = { ...DEFAULT_SETTINGS, ...settings };
-  return { fd, im, fb, s, p: prepare(fd, im.vertices, im.indices, fb, [], s) };
+  return { fd, im, fb, s, p: prepare({ fd, vertices: im.vertices, indices: im.indices }, { settings: s, featureBits: fb }) };
 }
 
 describe('cube', () => {
@@ -87,13 +88,14 @@ describe('horizontal plate', () => {
     expect(ax.extents[0]).toBeCloseTo(40, 4);
     expect(ax.extents[1]).toBeCloseTo(10, 4);
     expect(ax.extents[2]).toBeCloseTo(1, 4);
-    const p = prepare(fd, im.vertices, im.indices, bits, [ax], DEFAULT_SETTINGS);
+    const p = prepare({ fd, vertices: im.vertices, indices: im.indices }, { settings: DEFAULT_SETTINGS, featureBits: bits, features: [ax] });
     const up = evaluate(p, 0, 0);
     expect(up.features[0].longElev).toBeCloseTo(0, 4);
     expect(up.features[0].thickTilt).toBeCloseTo(90, 4);
     const t = evaluate(p, 30, 0);
     expect(t.features[0].longElev).toBeCloseTo(30, 4);
     expect(t.features[0].support).toBeCloseTo(t.support, 6);
+    expect(t.features[0].area).toBeCloseTo(2 * (400 + 40 + 10), 3); // the whole plate, at importance 1
   });
 });
 
@@ -141,33 +143,73 @@ describe('box selection', () => {
   });
 });
 
+/** A row with the given auto metrics (surface 1000 mm²) and plain measures. */
+const row = (auto: Partial<AutoMetrics>, plain: Partial<OrientationResult> = {}): OrientationResult => ({
+  tilt: 0, az: 0, u: [0, 0, 1], support: 0, rough: 0, islands: 0, height: 10, footprint: 20, features: [], refined: false,
+  auto: { surface: 1000, support: 0, rough: 0, stair: 0, islands: 0, thin: 0, thinFlat: 0, partElev: [], ...auto },
+  ...plain,
+});
+
+describe('scores', () => {
+  it('price every measure in support-equivalent mm², as a percentage of the important surface', () => {
+    const r = row({ support: 10, islands: 2, rough: 50, stair: 20, thin: 10 });
+    const cost = 10 + ISLAND_PRICE * 2 + ROUGH_PRICE * 50 + STAIR_PRICE * 20 + THIN_PRICE * 10;
+    expect(scores([r], DEFAULT_WEIGHTS)[0]).toBeCloseTo((100 * cost) / 1000, 9);
+    const parts = breakdown(r, [r], DEFAULT_WEIGHTS);
+    expect(parts.support).toBeCloseTo(1, 9);
+    expect(Object.values(parts).reduce((a, b) => a + b, 0)).toBeCloseTo(scores([r], DEFAULT_WEIGHTS)[0], 9);
+  });
+
+  it('weights scale their term, and 0 drops it', () => {
+    const r = row({ support: 10, rough: 50 });
+    const w = (support: number, rough: number): Weights => ({ ...DEFAULT_WEIGHTS, terms: { ...DEFAULT_WEIGHTS.terms, support, rough } });
+    expect(scores([r], w(2, 1))[0]).toBeCloseTo((100 * (20 + ROUGH_PRICE * 50)) / 1000, 9);
+    expect(scores([r], w(0, 1))[0]).toBeCloseTo((100 * ROUGH_PRICE * 50) / 1000, 9);
+  });
+
+  it('do not depend on the other rows, except for build height', () => {
+    const a = row({ support: 10 }), b = row({ support: 30 });
+    expect(scores([a, b], DEFAULT_WEIGHTS)[0]).toBe(scores([a], DEFAULT_WEIGHTS)[0]);
+    const tall = row({}, { height: 15 });
+    const h: Weights = { ...DEFAULT_WEIGHTS, terms: { ...DEFAULT_WEIGHTS.terms, height: 1 } };
+    // 50% taller than the shortest row costs 5 × HEIGHT_SHARE of the surface.
+    expect(scores([row({}), tall], h)[1]).toBeCloseTo(100 * 5 * HEIGHT_SHARE, 9);
+  });
+
+  it('price features: support on them, and their long axis lying flat', () => {
+    const feat = (support: number, longElev: number) => ({ support, rough: 0, longElev, thickTilt: 0, area: 100 });
+    const r = row({}, { features: [feat(2, 60)] });
+    const w: Weights = { ...DEFAULT_WEIGHTS, mode: 'weighted', features: [{ steep: 1, support: 1 }] };
+    expect(scores([r], w)[0]).toBeCloseTo((100 * (FEATURE_SUPPORT_PRICE * 2 + THIN_PRICE * 100 * 0.25)) / 1000, 6);
+  });
+});
+
 describe('ranking and sweep', () => {
   it('Pareto front excludes dominated rows', () => {
-    const mk = (s: number, r: number) => ({ tilt: 0, az: 0, u: [0, 0, 1] as [number, number, number], support: s, rough: r, height: 1, footprint: 0, features: [], refined: false, auto: null });
+    const mk = (s: number, r: number) => ({ tilt: 0, az: 0, u: [0, 0, 1] as [number, number, number], support: s, rough: r, islands: 0, height: 1, footprint: 0, features: [], refined: false, auto: null });
     const front = paretoFront([mk(1, 5), mk(2, 2), mk(3, 3), mk(1, 6)], { ...DEFAULT_WEIGHTS, mode: 'weighted' });
     expect(front).toEqual([true, true, false, false]);
   });
 
-  it('Auto Pareto front ignores footprint above the minimum', () => {
-    const mk = (sup: number, fp: number) => ({ tilt: 0, az: 0, u: [0, 0, 1] as [number, number, number], support: 0, rough: 0, height: 1, footprint: fp, features: [], refined: false, auto: { support: sup, rough: 1, stair: 0, thinFlat: 0.5, partElev: [] } });
+  it('Pareto front ignores footprint above the minimum', () => {
+    const mk = (support: number, footprint: number) => row({ support }, { footprint });
     // Footprints 12 and 30 are both over the minimum of 10, so neither beats the other.
     // Footprint 5 is short of it: dominated at equal support, a real trade-off at lower support.
-    const front = paretoFront([mk(2, 12), mk(2, 30), mk(2, 5), mk(1, 5), mk(3, 30)], { ...DEFAULT_WEIGHTS, mode: 'auto', autoFootprint: 1, footprintMin: 10 }, 0);
+    const w: Weights = { ...DEFAULT_WEIGHTS, terms: { ...DEFAULT_WEIGHTS.terms, footprint: 1 }, footprintMin: 10 };
+    const front = paretoFront([mk(2, 12), mk(2, 30), mk(2, 5), mk(1, 5), mk(3, 30)], w, 0);
     expect(front).toEqual([true, true, false, true, false]);
   });
 
-  it('Auto Pareto front treats near-ties as ties and always keeps the top-scoring row', () => {
-    const mk = (sup: number, rough: number) => ({ tilt: 0, az: 0, u: [0, 0, 1] as [number, number, number], support: 0, rough: 0, height: 1, footprint: 20, features: [], refined: false, auto: { support: sup, rough, stair: 0, thinFlat: 0.5, partElev: [] } });
-    // Spread is 100 on both metrics, so a 5% tie step is 5. Row 1 beats row 0 on support by only 1
-    // and loses on rough by 3: a near-tie on both, so row 0 (better score) covers it. Row 2 is a
-    // real trade-off. Row 3 is dominated outright.
-    const rows: OrientationResult[] = [mk(10, 0), mk(9, 3), mk(0, 50), mk(100, 100)];
-    const w = { ...DEFAULT_WEIGHTS, mode: 'auto' as const };
-    expect(paretoFront(rows, w, 0)).toEqual([true, true, true, false]);
-    const front = paretoFront(rows, w);
+  it('Pareto front treats near-ties as ties and always keeps the top-scoring row', () => {
+    const mk = (support: number, rough: number) => row({ support, rough });
+    // Spreads: support 100, rough cost 0.2 × 100 = 20, so 5% tie steps are 5 and 1. Row 1 beats
+    // row 0 on support by only 1 and loses on rough: a near-tie, so row 0 (better score) covers
+    // it. Row 2 is a real trade-off. Row 3 is dominated outright.
+    const rows: OrientationResult[] = [mk(10, 0), mk(9, 8), mk(0, 60), mk(100, 100)];
+    expect(paretoFront(rows, DEFAULT_WEIGHTS, 0)).toEqual([true, true, true, false]);
+    const front = paretoFront(rows, DEFAULT_WEIGHTS);
     expect(front).toEqual([true, false, true, false]);
-    const best = rank(rows, w)[0];
-    expect(front[rows.indexOf(best)]).toBe(true);
+    expect(front[rows.indexOf(rank(rows, DEFAULT_WEIGHTS)[0])]).toBe(true);
   });
 
   it('sweep returns coarse grid plus refinement, best first under default ranking', () => {
@@ -179,6 +221,19 @@ describe('ranking and sweep', () => {
     expect(best.support).toBe(0);
     expect(best.rough).toBe(0);
   });
+
+  it('sweep steps report progress, one per row, and can be stopped', () => {
+    const { p } = setup(soup(box([0, 0, 0], [10, 10, 10])));
+    const steps = sweepSteps(p, DEFAULT_SWEEP);
+    const first = steps.next();
+    expect(first.done).toBe(false);
+    expect(first.value).toEqual({ done: 1, total: expect.any(Number) });
+    let n = 1, last = first;
+    for (let s = steps.next(); !s.done; s = steps.next()) { n++; last = s; }
+    expect(n).toBe(sweep(p).length);
+    expect(last.value).toEqual({ done: n, total: n });
+    expect(sweepSteps(p).return([]).done).toBe(true);
+  });
 });
 
 describe('stair-stepping', () => {
@@ -187,7 +242,7 @@ describe('stair-stepping', () => {
   const run = (baseMode: 'cut' | 'keep', tilt: number) => {
     const fd = computeFaceData(pos), im = indexMesh(pos);
     const s = { ...DEFAULT_SETTINGS, baseMode, baseTop: 1 };
-    const p = prepare(fd, im.vertices, im.indices, new Uint8Array(fd.count), [], s, 61, { weight: new Float32Array(fd.count).fill(1), parts: [] });
+    const p = prepare({ fd, vertices: im.vertices, indices: im.indices }, { settings: s, auto: { weight: new Float32Array(fd.count).fill(1), parts: [] } });
     return evaluate(p, tilt, 0).auto!.stair;
   };
 
@@ -203,15 +258,14 @@ describe('stair-stepping', () => {
 });
 
 describe('manual weights', () => {
-  const mk = (sup: number, h: number) => ({ tilt: 0, az: 0, u: [0, 0, 1] as [number, number, number], support: 0, rough: 0, height: h, footprint: 20, features: [], refined: false, auto: { support: sup, rough: 1, stair: 1, thinFlat: 0.5, partElev: [] } });
-  const rows = [mk(1, 30), mk(2, 10)];
+  const rows = [row({ support: 1 }, { height: 30 }), row({ support: 2 }, { height: 10 })];
 
   it('score like Automatic at the defaults', () => {
     expect(scores(rows, { ...DEFAULT_WEIGHTS, mode: 'weighted' })).toEqual(scores(rows, DEFAULT_WEIGHTS));
   });
 
   it('can add build height', () => {
-    const w = { ...DEFAULT_WEIGHTS, mode: 'weighted' as const, height: 2 };
+    const w: Weights = { ...DEFAULT_WEIGHTS, mode: 'weighted', terms: { ...DEFAULT_WEIGHTS.terms, height: 2 } };
     expect(rank(rows, w)[0]).toBe(rows[1]);
     expect(rank(rows, DEFAULT_WEIGHTS)[0]).toBe(rows[0]);
   });

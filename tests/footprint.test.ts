@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { indexMesh, computeFaceData } from '../src/core/mesh';
 import { buildFootprintIndex, footprintArea } from '../src/core/footprint';
-import { prepare, evaluate, scores, footprintShortfall, DEFAULT_SETTINGS, DEFAULT_WEIGHTS, type Weights } from '../src/core/analysis';
+import { prepare, evaluate, DEFAULT_SETTINGS } from '../src/core/analysis';
+import { scores, breakdown, footprintShortfall, DEFAULT_WEIGHTS, FOOTPRINT_SHARE, type Weights } from '../src/core/score';
 import { upVector } from '../src/core/orient';
 import { box, gridBox, soup } from './helpers';
 
@@ -65,16 +66,18 @@ describe('footprint', () => {
     const pos = soup(gridBox([0, 0, 0], [30, 4, 0.8], 1));
     const fd = computeFaceData(pos), im = indexMesh(pos);
     const auto = { weight: new Float32Array(fd.count).fill(1), parts: [] };
-    const p = prepare(fd, im.vertices, im.indices, new Uint8Array(fd.count), [], DEFAULT_SETTINGS, 61, auto);
+    const p = prepare({ fd, vertices: im.vertices, indices: im.indices }, { settings: DEFAULT_SETTINGS, auto });
     const flat = evaluate(p, 0, 0), tilted = evaluate(p, 30, 0);
     expect(flat.footprint).toBeCloseTo(120, 3);
     expect(tilted.footprint).toBeLessThan(10);
     expect(footprintShortfall(120, 20)).toBe(0);
     expect(footprintShortfall(5, 20)).toBeCloseTo(0.75, 9);
     expect(footprintShortfall(5, 10)).toBeCloseTo(0.5, 9);
-    const only: Weights = { ...DEFAULT_WEIGHTS, mode: 'auto', autoSupport: 0, autoRough: 0, autoThin: 0, autoFootprint: 1 };
+    const only: Weights = { ...DEFAULT_WEIGHTS, terms: { support: 0, islands: 0, rough: 0, stair: 0, thin: 0, footprint: 1, height: 0 } };
     const s = scores([flat, tilted], only);
     expect(s[0]).toBe(0);
-    expect(s[1]).toBeCloseTo(footprintShortfall(tilted.footprint, only.footprintMin), 9);
+    // No flat contact at all costs FOOTPRINT_SHARE of the important surface.
+    expect(s[1]).toBeCloseTo(100 * FOOTPRINT_SHARE * footprintShortfall(tilted.footprint, only.footprintMin), 6);
+    expect(breakdown(tilted, [flat, tilted], DEFAULT_WEIGHTS).footprint).toBe(0); // off by default
   });
 });

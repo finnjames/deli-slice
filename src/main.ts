@@ -3,10 +3,9 @@ import { parseSTL, writeBinarySTL } from './core/stl';
 import { parse3MF, write3MF } from './core/threemf';
 import { computeFaceData, indexMesh, bbox, type FaceData, type IndexedMesh, type BBox, type Vec3 } from './core/mesh';
 import { detectBase, baseMask, bedContact, type BaseDetection } from './core/base';
-import {
-  classifyFaces, rank, scores, paretoFront, DEFAULT_SETTINGS, DEFAULT_SWEEP, DEFAULT_WEIGHTS,
-  type FeatureAxes, type OrientationResult, type Settings, type Weights,
-} from './core/analysis';
+import { classifyFaces, DEFAULT_SETTINGS, DEFAULT_SWEEP, type FeatureAxes, type OrientationResult, type Settings } from './core/analysis';
+import { rank, scores, paretoFront, breakdown, TERMS, DEFAULT_WEIGHTS, type FeatureWeights, type TermKey, type Weights } from './core/score';
+import { TERM_VIEWS, TERM_SHORT, fmt } from './ui/terms';
 import { featureAxes, selectBox, CentroidGrid, MAX_FEATURES } from './core/features';
 import { infoBtn, setupInfo } from './ui/info';
 import { describeLean, orientWith, slicerWorldAngles, validLabels, type AxisName, type LeanLabels } from './core/orient';
@@ -48,7 +47,8 @@ const state = {
   /** The feature being painted (null = not painting; clicks and drags orbit). */
   activeFeature: 0,
   painting: false,
-  weights: structuredClone(DEFAULT_WEIGHTS),
+  /** Manual's weights; feature weights are per slot. */
+  weights: { ...structuredClone(DEFAULT_WEIGHTS), features: Array.from({ length: MAX_FEATURES }, (): FeatureWeights => ({ steep: 0, support: 0 })) } as Weights,
   labels: { front: '-X', right: '+Y' } as LeanLabels,
   rows: [] as OrientationResult[],
   /** Feature slot index for each entry in rows[i].features. */
@@ -82,7 +82,6 @@ const state = {
 };
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
-const fmt = (x: number, d = 1) => (Number.isFinite(x) ? x.toFixed(d) : '–');
 const keyOf = (r: OrientationResult) => `${r.tilt}|${r.az}`;
 
 // ---------------- viewer ----------------
@@ -92,7 +91,6 @@ const viewer = new Viewer($('viewer'));
 // ---------------- worker ----------------
 
 let worker: Worker | null = null;
-let workerBusy = false;
 
 function newWorker(): Worker {
   const w = new Worker(new URL('./worker/sweep.worker.ts', import.meta.url), { type: 'module' });
@@ -113,13 +111,11 @@ function onWorkerMessage(m: WorkerResponse): void {
     p.hidden = false;
     p.value = m.done / Math.max(1, m.total);
   } else if (m.type === 'result') {
-    workerBusy = false;
     $<HTMLProgressElement>('progress').hidden = true;
     state.rows = m.rows;
     setStatus(`Swept ${m.rows.length} orientations in ${(m.ms / 1000).toFixed(1)} s.`);
     afterResults();
   } else if (m.type === 'error') {
-    workerBusy = false;
     $<HTMLProgressElement>('progress').hidden = true;
     setStatus(`Sweep failed: ${m.message}`);
   }
@@ -147,33 +143,20 @@ function runSweep(): void {
     renderPending();
     return;
   }
-  if (!worker) worker = newWorker();
-  else if (workerBusy) {
-    worker.terminate();
-    worker = newWorker();
-  }
-  // Compact active feature slots into bits 0..k-1 for the worker.
-  const slots: number[] = [];
-  const axes: FeatureAxes[] = [];
-  state.features.forEach((f, i) => {
-    if (f.axes) { slots.push(i); axes.push(f.axes); }
-  });
-  const bits = new Uint8Array(m.fd.count);
-  for (let i = 0; i < bits.length; i++) {
-    const b = state.featureBits[i];
-    if (!b) continue;
-    let o = 0;
-    slots.forEach((s, k) => { if (b & (1 << s)) o |= 1 << k; });
-    bits[i] = o;
-  }
+  // A busy worker drops its running sweep when this newer one arrives.
+  worker ??= newWorker();
+  // Compact the feature slots that have faces into bits 0..k-1 for the worker.
+  const slots = state.features.flatMap((f, i) => (f.axes ? [i] : []));
+  const bits = state.featureBits.map((b) => slots.reduce((o, s, k) => (b & (1 << s) ? o | (1 << k) : o), 0));
   state.rowSlots = slots;
   state.sweepId++;
-  workerBusy = true;
   setStatus('Sweeping orientations…');
+  const imp = state.geo.importance;
   const msg: WorkerRequest = {
-    type: 'sweep', id: state.sweepId, featureBits: bits, features: axes, settings: { ...state.settings },
+    type: 'sweep', id: state.sweepId, featureBits: bits, features: slots.map((s) => state.features[s].axes!),
+    settings: { ...state.settings },
     options: { ...DEFAULT_SWEEP, weights: weightsForRows() },
-    auto: state.geo.importance ? { weight: state.geo.importance.weight, parts: state.geo.importance.parts.map((ap) => ({ long: ap.long, weight: ap.weight })) } : null,
+    auto: { weight: imp.weight, parts: imp.parts.map(({ long, area }) => ({ long, area })) },
   };
   worker.postMessage(msg, [bits.buffer]);
 }
@@ -203,7 +186,6 @@ async function loadFile(file: File): Promise<void> {
     $('file-name').textContent = `${file.name} · ${fd.count.toLocaleString()} triangles · ${fmt(bb.max[0] - bb.min[0])}×${fmt(bb.max[1] - bb.min[1])}×${fmt(bb.max[2] - bb.min[2])} mm`;
     worker?.terminate();
     worker = newWorker();
-    workerBusy = false;
     state.preview = null;
     setStatus('');
     setupBaseControls();
@@ -807,74 +789,87 @@ viewer.canvas.addEventListener('pointerup', (e) => {
 
 // ---------------- ranking / weights ----------------
 
-function renderWeights(): void {
-  const host = $('weights');
-  const w = state.weights;
-  const imp = state.geo.importance;
-  host.innerHTML = '';
-  const intro = document.createElement('p');
-  intro.className = 'muted small';
-  host.appendChild(intro);
-  if (!imp) {
-    intro.textContent = 'Ranking starts when part analysis finishes.';
-    if (w.mode === 'auto') return;
-  } else if (w.mode === 'auto') {
-    intro.textContent = 'Favors orientations that keep supports and rough surfaces off detail and stand thin parts up.';
-    return;
-  } else {
-    intro.textContent = 'Starts from Automatic’s weights. Thin and detailed faces count up to 4×. Lower scores are better.';
-  }
-  const add = (label: string, text: string, get: () => number, set: (v: number) => void, def: number) => {
-    const row = document.createElement('div');
-    row.className = 'row small';
-    row.innerHTML = `<span class="lbl"><label>${label}</label>${infoBtn(label, text)}</span><input type="range" min="0" max="2" step="0.1" value="${get()}" data-default="${def}" /><span class="val">${get().toFixed(1)}</span>`;
-    const inp = row.querySelector('input') as HTMLInputElement;
-    inp.addEventListener('input', () => {
-      set(+inp.value);
-      (row.querySelector('.val') as HTMLElement).textContent = (+inp.value).toFixed(1);
-      reRank();
-    });
-    // On release, re-sweep so the 1° refinement follows the new top 5.
-    inp.addEventListener('change', () => scheduleSweep(0));
-    host.appendChild(row);
-  };
-  add('Support on important faces', 'How much to avoid supports on detailed and thin surfaces. Supports leave scars where they touch.', () => w.autoSupport, (v) => (w.autoSupport = v), DEFAULT_WEIGHTS.autoSupport);
-  add('Rough overhang on important faces', 'How much to avoid shallow overhangs on important surfaces. They print rough even without supports.', () => w.autoRough, (v) => (w.autoRough = v), DEFAULT_WEIGHTS.autoRough);
-  add('Stair-stepping on important faces', 'How much to avoid nearly flat upward surfaces on important areas. Layers show there as visible steps. The base is ignored.', () => w.autoStair, (v) => (w.autoStair = v), DEFAULT_WEIGHTS.autoStair);
-  add('Thin parts lying flat', 'How much to keep thin parts like swords and staffs upright. Thin parts lying flat print jagged and can sag.', () => w.autoThin, (v) => (w.autoThin = v), DEFAULT_WEIGHTS.autoThin);
-  add('Small footprint', 'How much to avoid little contact with the bed. Prints with too little contact can come loose. Raise it if your slicer can’t paint supports around the base for you.', () => w.autoFootprint, (v) => (w.autoFootprint = v), DEFAULT_WEIGHTS.autoFootprint);
-  const minRow = document.createElement('div');
-  minRow.className = 'row small';
-  minRow.innerHTML = `<span class="lbl"><label for="fp-min">Minimum footprint (mm²)</label>${infoBtn('Minimum footprint', 'Contact with the bed below this area is penalized. Raise it if tilted prints come loose. It often decides how far the top pick tilts.')}</span><input id="fp-min" type="number" min="0" step="5" value="${w.footprintMin}" />`;
-  (minRow.querySelector('input') as HTMLInputElement).addEventListener('change', (e) => {
+interface Slider {
+  label: string;
+  info: string;
+  get: () => number;
+  set: (v: number) => void;
+  def: number;
+}
+
+/** One weight slider: re-ranks while dragged, re-sweeps on release so the refinement follows the new top 5. */
+function sliderRow({ label, info, get, set, def }: Slider): HTMLElement {
+  const row = document.createElement('div');
+  row.className = 'row small';
+  row.innerHTML = `<span class="lbl"><label>${label}</label>${infoBtn(label, info)}</span><input type="range" min="0" max="3" step="0.1" value="${get()}" data-default="${def}" /><span class="val">${get().toFixed(1)}×</span>`;
+  const inp = row.querySelector('input')!;
+  inp.addEventListener('input', () => {
+    set(+inp.value);
+    row.querySelector('.val')!.textContent = `${(+inp.value).toFixed(1)}×`;
+    reRank();
+  });
+  inp.addEventListener('change', () => scheduleSweep(0));
+  return row;
+}
+
+function footprintMinRow(w: Weights): HTMLElement {
+  const row = document.createElement('div');
+  row.className = 'row small';
+  row.innerHTML = `<span class="lbl"><label for="fp-min">Minimum footprint (mm²)</label>${infoBtn('Minimum footprint', 'Contact with the bed below this area is penalized. Raise it if tilted prints come loose. It often decides how far the top pick tilts.')}</span><input id="fp-min" type="number" min="0" step="5" value="${w.footprintMin}" />`;
+  row.querySelector('input')!.addEventListener('change', (e) => {
     const v = +(e.target as HTMLInputElement).value;
     if (!Number.isFinite(v) || v < 0) return;
     w.footprintMin = v;
     reRank();
     scheduleSweep(0);
   });
-  host.appendChild(minRow);
-  add('Build height', 'How much to prefer shorter prints. Taller prints take longer and have more chances to fail.', () => w.height, (v) => (w.height = v), DEFAULT_WEIGHTS.height);
-  state.features.forEach((f, k) => {
-    if (!f.axes) return;
-    add(`${f.name}: steep long axis`, 'How much to stand this feature upright. Thin blades print best standing up.', () => w.featureElev[k], (v) => (w.featureElev[k] = v), 0);
-    add(`${f.name}: support area`, 'How much to keep supports off this feature.', () => w.featureSupport[k], (v) => (w.featureSupport[k] = v), 0);
+  return row;
+}
+
+/** Links that highlight each part Automatic keeps upright, with its share of their area. */
+function trackedPartsRow(imp: Importance): HTMLElement {
+  const list = document.createElement('div');
+  list.className = 'small muted';
+  list.innerHTML = 'Tracked thin parts: ' + imp.parts.map((ap, k) => `<a href="#" data-k="${k}">#${k + 1}</a> ${ap.extent.toFixed(1)} mm (${Math.round(ap.share * 100)}%)`).join(', ');
+  list.querySelectorAll<HTMLAnchorElement>('a').forEach((a) => {
+    a.onclick = (e) => {
+      e.preventDefault();
+      const key = `auto${a.dataset.k}`;
+      state.preview = state.preview?.key === key ? null : { key, faces: imp.parts[+a.dataset.k!].faces };
+      refreshColors();
+    };
   });
-  if (imp && imp.parts.length) {
-    const list = document.createElement('div');
-    list.className = 'small muted';
-    list.innerHTML = 'Tracked thin parts: ' + imp.parts.map((ap, k) => `<a href="#" data-k="${k}">#${k + 1}</a> ${ap.extent.toFixed(1)} mm (${Math.round(ap.weight * 100)}%)`).join(', ');
-    list.querySelectorAll<HTMLAnchorElement>('a').forEach((a) => {
-      a.onclick = (e) => {
-        e.preventDefault();
-        const ap = imp.parts[+a.dataset.k!];
-        const key = `auto${a.dataset.k}`;
-        state.preview = state.preview?.key === key ? null : { key, faces: ap.faces };
-        refreshColors();
-      };
-    });
-    host.appendChild(list);
-  }
+  return list;
+}
+
+const WEIGHTS_INTRO = {
+  pending: 'Ranking starts when part analysis finishes.',
+  auto: 'Favors orientations that keep supports, islands, and rough surfaces off visible detail and stand thin parts up.',
+  weighted: 'Starts from Automatic’s weights (1×). Thin and detailed faces count up to 4×, and faces that point down on the table count half. Lower scores are better.',
+};
+
+function renderWeights(): void {
+  const host = $('weights');
+  const w = state.weights;
+  const imp = state.geo.importance;
+  const intro = document.createElement('p');
+  intro.className = 'muted small';
+  intro.textContent = !imp ? WEIGHTS_INTRO.pending : WEIGHTS_INTRO[w.mode];
+  const manual = w.mode === 'weighted';
+  const termSliders = TERMS.map((t): Slider => ({
+    label: TERM_VIEWS[t.key].label, info: TERM_VIEWS[t.key].info,
+    get: () => w.terms[t.key], set: (v) => { w.terms[t.key] = v; }, def: DEFAULT_WEIGHTS.terms[t.key],
+  }));
+  const featureSliders = state.features.flatMap((f, k): Slider[] => (f.axes ? [
+    { label: `${f.name}: steep long axis`, info: 'How much to stand this feature upright. Thin blades print best standing up.', get: () => w.features[k].steep, set: (v) => { w.features[k].steep = v; }, def: 0 },
+    { label: `${f.name}: support area`, info: 'How much to keep supports off this feature.', get: () => w.features[k].support, set: (v) => { w.features[k].support = v; }, def: 0 },
+  ] : []));
+  const rows: HTMLElement[] = !manual ? [] : [
+    ...termSliders.flatMap((sl, i) => (TERMS[i].key === 'footprint' ? [sliderRow(sl), footprintMinRow(w)] : [sliderRow(sl)])),
+    ...featureSliders.map(sliderRow),
+    ...(imp?.parts.length ? [trackedPartsRow(imp)] : []),
+  ];
+  host.replaceChildren(intro, ...rows);
   host.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach(syncRange);
 }
 
@@ -888,11 +883,11 @@ $<HTMLSelectElement>('rank-mode').addEventListener('change', (e) => {
   scheduleSweep(0); // refine around the new top 5
 });
 
-/** Weights are stored per feature slot; ranking functions index by result feature position. */
+/** The weights to rank with: Automatic's defaults or Manual's, with feature weights in row order (stored per slot). */
 function weightsForRows(): Weights {
-  // Automatic always ranks with the defaults; Manual uses the user's.
-  const w = state.weights.mode === 'auto' ? { ...DEFAULT_WEIGHTS } : state.weights;
-  return { ...w, featureElev: state.rowSlots.map((s) => w.featureElev[s] ?? 0), featureSupport: state.rowSlots.map((s) => w.featureSupport[s] ?? 0) };
+  const manual = state.weights.mode === 'weighted';
+  const w = manual ? state.weights : DEFAULT_WEIGHTS;
+  return { ...w, features: state.rowSlots.map((s) => (manual ? state.weights.features[s] : { steep: 0, support: 0 })) };
 }
 
 function reRank(): void {
@@ -952,42 +947,55 @@ interface Col {
   label: string;
   title?: string;
   cls?: string;
-  value: (r: OrientationResult) => number | string;
-  render?: (r: OrientationResult) => string;
+  /** Sort key: ascending sorts best first. */
+  value: (r: OrientationResult) => number;
+  render: (r: OrientationResult) => string;
 }
 
+const numCol = (key: string, label: string, get: (r: OrientationResult) => number, digits: number, title?: string, higherIsBetter = false): Col => ({
+  key, label, title, value: (r) => (higherIsBetter ? -get(r) : get(r)), render: (r) => fmt(get(r), digits),
+});
+
+/**
+ * Table columns. In Automatic without “All columns”, only the main ones: the score's biggest
+ * movers and the plain support area.
+ */
 function columns(): Col[] {
-  const cols: Col[] = [
-    { key: 'rank', label: '#', value: (r) => state.rankIdx.get(r) ?? 0 },
-    { key: 'pareto', label: '★', title: 'Best trade-offs. No other row is better on every measure.', value: (r) => (state.pareto.get(r) ? 0 : 1), render: (r) => (state.pareto.get(r) ? '★' : ''), cls: 'pareto' },
-    { key: 'tilt', label: 'Tilt°', value: (r) => r.tilt, cls: 'tilt' },
-    { key: 'az', label: 'Az°', value: (r) => r.az },
-    { key: 'support', label: 'Support mm²', value: (r) => r.support, render: (r) => fmt(r.support) },
-    { key: 'rough', label: 'Rough mm²', value: (r) => r.rough, render: (r) => fmt(r.rough) },
-    { key: 'height', label: 'Height mm', value: (r) => r.height, render: (r) => fmt(r.height) },
-    { key: 'footprint', label: 'Footprint mm²', title: 'Flat contact area with the bed.', value: (r) => -r.footprint, render: (r) => `<span class="${weightsForRows().autoFootprint > 0 && +r.footprint.toFixed(1) < weightsForRows().footprintMin ? 'low' : ''}">${fmt(r.footprint)}</span>` },
-  ];
-  state.rowSlots.forEach((slot, k) => {
-    const n = state.features[slot].name;
-    cols.push(
-      { key: `f${k}s`, label: `${n} sup`, value: (r) => r.features[k]?.support ?? 0, render: (r) => fmt(r.features[k]?.support ?? NaN) },
-      { key: `f${k}r`, label: `${n} rough`, value: (r) => r.features[k]?.rough ?? 0, render: (r) => fmt(r.features[k]?.rough ?? NaN) },
-      { key: `f${k}e`, label: `${n} long∠`, title: 'How steeply the feature’s long axis stands. Steeper is better for blades.', value: (r) => -(r.features[k]?.longElev ?? 0), render: (r) => fmt(r.features[k]?.longElev ?? NaN, 0) },
-      { key: `f${k}t`, label: `${n} thick∠`, title: 'How far the feature’s thin side tilts.', value: (r) => r.features[k]?.thickTilt ?? 0, render: (r) => fmt(r.features[k]?.thickTilt ?? NaN, 0) },
-    );
+  const w = weightsForRows();
+  const auto = !!state.rows[0]?.auto;
+  const brief = state.weights.mode === 'auto' && !state.allColumns;
+  const scoreTitle = (r: OrientationResult) => {
+    const b = breakdown(r, state.rows, w);
+    return TERMS.filter((t) => b[t.key] !== 0).map((t) => `${TERM_SHORT[t.key]} ${b[t.key].toFixed(2)}%`).join(' + ');
+  };
+  const termCols = !auto ? [] : TERMS.flatMap((t): Col[] => {
+    const v = TERM_VIEWS[t.key];
+    if (brief && !v.main) return [];
+    const col = numCol(t.key, v.measure.column, v.measure.value, v.measure.digits, v.measure.title, v.measure.higherIsBetter);
+    // Footprint under the minimum is marked when it counts against the score.
+    return t.key !== 'footprint' ? [col]
+      : [{ ...col, render: (r) => `<span class="${w.terms.footprint > 0 && +r.footprint.toFixed(1) < w.footprintMin ? 'low' : ''}">${fmt(r.footprint)}</span>` }];
   });
-  if (state.rows[0]?.auto) {
-    cols.push(
-      { key: 'isup', label: 'Imp. support', title: 'Support area, weighted by importance.', value: (r) => r.auto?.support ?? 0, render: (r) => fmt(r.auto?.support ?? NaN) },
-      { key: 'irough', label: 'Imp. rough', title: 'Rough overhang area, weighted by importance.', value: (r) => r.auto?.rough ?? 0, render: (r) => fmt(r.auto?.rough ?? NaN, 0) },
-      { key: 'istair', label: 'Imp. stairs', title: 'Stair-stepped area, weighted by importance.', value: (r) => r.auto?.stair ?? 0, render: (r) => fmt(r.auto?.stair ?? NaN, 0) },
-      { key: 'tflat', label: 'Thin flat', title: 'How flat thin parts lie. 0 is upright and 1 is flat.', value: (r) => r.auto?.thinFlat ?? 0, render: (r) => fmt(r.auto?.thinFlat ?? NaN, 2) },
-    );
-  }
-  cols.push({ key: 'score', label: 'Score', value: (r) => state.score.get(r) ?? 0, render: (r) => fmt(state.score.get(r) ?? NaN, 3) });
-  // Auto's default view: the columns that decide its ranking. The rest are under “All columns”.
-  const extra = new Set(['rough', 'height', 'footprint', 'irough', 'istair']);
-  return state.weights.mode === 'auto' && !state.allColumns ? cols.filter((c) => !extra.has(c.key)) : cols;
+  const featureCols = state.rowSlots.flatMap((slot, k): Col[] => {
+    const n = state.features[slot].name;
+    return [
+      numCol(`f${k}s`, `${n} sup`, (r) => r.features[k]?.support ?? NaN, 1),
+      numCol(`f${k}r`, `${n} rough`, (r) => r.features[k]?.rough ?? NaN, 1),
+      numCol(`f${k}e`, `${n} long∠`, (r) => r.features[k]?.longElev ?? NaN, 0, 'How steeply the feature’s long axis stands. Steeper is better for blades.', true),
+      numCol(`f${k}t`, `${n} thick∠`, (r) => r.features[k]?.thickTilt ?? NaN, 0, 'How far the feature’s thin side tilts.'),
+    ];
+  });
+  return [
+    { key: 'rank', label: '#', value: (r) => state.rankIdx.get(r) ?? 0, render: (r) => String(state.rankIdx.get(r) ?? '') },
+    { key: 'pareto', label: '★', title: 'Best trade-offs. No other row is better on every measure.', cls: 'pareto', value: (r) => (state.pareto.get(r) ? 0 : 1), render: (r) => (state.pareto.get(r) ? '★' : '') },
+    { key: 'tilt', label: 'Tilt°', cls: 'tilt', value: (r) => r.tilt, render: (r) => String(r.tilt) },
+    { key: 'az', label: 'Az°', value: (r) => r.az, render: (r) => String(r.az) },
+    numCol('plain-support', 'Support mm²', (r) => r.support, 1, 'Area that needs support (mm²).'),
+    ...(brief ? [] : [numCol('plain-rough', 'Rough mm²', (r) => r.rough, 1, 'Rough overhang area (mm²).')]),
+    ...featureCols,
+    ...termCols,
+    { key: 'score', label: 'Score %', title: 'Weighted cost as a percentage of the important surface. Hover a score for its parts.', value: (r) => state.score.get(r) ?? 0, render: (r) => (auto ? `<span title="${scoreTitle(r)}">${fmt(state.score.get(r) ?? NaN, 2)}</span>` : fmt(state.score.get(r) ?? NaN, 1)) },
+  ];
 }
 
 /** “1 face”, “2 faces”: a count with its noun in the matching number. */
@@ -1008,11 +1016,7 @@ function renderTable(): void {
   const starOnly = $('pareto-only').getAttribute('aria-pressed') === 'true';
   if (starOnly) rows = rows.filter((r) => state.pareto.get(r));
   const col = cols.find((c) => c.key === state.sortKey) ?? cols[0];
-  rows = [...rows].sort((a, b) => {
-    const va = col.value(a), vb = col.value(b);
-    const c = typeof va === 'string' ? va.localeCompare(vb as string) : (va as number) - (vb as number);
-    return state.sortAsc ? c : -c;
-  });
+  rows = [...rows].sort((a, b) => (state.sortAsc ? 1 : -1) * (col.value(a) - col.value(b)));
   const total = rows.length;
   if (!state.showAll) rows = rows.slice(0, TOP_ROWS);
   const more = $<HTMLButtonElement>('see-more');
@@ -1020,7 +1024,7 @@ function renderTable(): void {
   more.textContent = state.showAll ? 'See fewer' : 'See more';
   const head = `<thead><tr>${cols.map((c) => `<th data-k="${c.key}" class="${c.cls ?? ''} ${c.key === state.sortKey ? `sorted ${state.sortAsc ? 'asc' : ''}` : ''}" title="${c.title ?? ''}">${c.label}</th>`).join('')}</tr></thead>`;
   const body = rows
-    .map((r, i) => `<tr data-i="${i}" class="${r === state.selected ? 'sel' : ''} ${r.refined ? 'refined' : ''}">${cols.map((c) => `<td class="${c.cls ?? ''}">${c.render ? c.render(r) : c.value(r)}</td>`).join('')}</tr>`)
+    .map((r, i) => `<tr data-i="${i}" class="${r === state.selected ? 'sel' : ''} ${r.refined ? 'refined' : ''}">${cols.map((c) => `<td class="${c.cls ?? ''}">${c.render(r)}</td>`).join('')}</tr>`)
     .join('');
   table.innerHTML = head + `<tbody>${body}</tbody>`;
   $('table-count').textContent = !state.rows.length ? ''
@@ -1164,10 +1168,13 @@ function thicknessColor(t: number): [number, number, number] {
   return [0.85, 0.15, 0.1];
 }
 
-/** Importance weight 1 (gray) → 4 (magenta). */
-function importanceColor(w: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, (w - 1) / 3));
-  return [0.6 + 0.35 * t, 0.6 - 0.45 * t, 0.62 + 0.25 * t];
+type RGB = [number, number, number];
+const mix = (a: RGB, b: RGB, t: number): RGB => [0, 1, 2].map((k) => a[k] + (b[k] - a[k]) * Math.max(0, Math.min(1, t))) as RGB;
+
+/** Importance weight 0.5 (slate: faces down, seen least) → 1 (gray) → 4 (magenta: thin or finely detailed). */
+function importanceColor(w: number): RGB {
+  const gray: RGB = [0.6, 0.6, 0.62];
+  return w < 1 ? mix(gray, [0.36, 0.41, 0.5], (1 - w) / 0.5) : mix(gray, [0.95, 0.15, 0.87], (w - 1) / 3);
 }
 
 function segmentColor(id: number): [number, number, number] {
@@ -1185,9 +1192,9 @@ function renderLegend(): void {
     const g = [0, 0.25, 0.5, 1, 2, 4].map((t) => thicknessColor(t).map((c) => Math.round(c * 255)).join(','));
     host.innerHTML = `<span>thin 0 mm</span><i class="grad" style="background: linear-gradient(90deg, ${g.map((c) => `rgb(${c})`).join(', ')})"></i><span>4+ mm thick</span>`;
   } else if (state.overlay === 'importance') {
-    const g = [1, 2, 3, 4].map((w) => importanceColor(w).map((c) => Math.round(c * 255)).join(','));
+    const g = [0.5, 1, 2, 3, 4].map((w) => importanceColor(w).map((c) => Math.round(c * 255)).join(','));
     host.innerHTML = state.geo.importance
-      ? `<span>importance 1×</span><i class="grad" style="background: linear-gradient(90deg, ${g.map((c) => `rgb(${c})`).join(', ')})"></i><span>4× (thin or finely detailed)</span>`
+      ? `<span>importance 0.5× (faces down)</span><i class="grad" style="background: linear-gradient(90deg, ${g.map((c) => `rgb(${c})`).join(', ')})"></i><span>4× (thin or finely detailed)</span>`
       : '<span>Importance appears after part analysis.</span>';
   } else if (state.overlay === 'segments') {
     host.innerHTML = state.geo.seg ? '<span>One color per segment (thickness-based)</span>' : '<span>Segments appear after part analysis.</span>';
@@ -1272,30 +1279,28 @@ function renderSelected(): void {
   const lean = describeLean(r.u, state.labels);
   const ang = slicerWorldAngles(r.u);
   // One row per metric: [label, value HTML, optional tooltip].
+  const w = weightsForRows();
+  const b = r.auto ? breakdown(r, state.rows, w) : null;
+  const termRow = (key: TermKey): [string, string, string?] => {
+    const { label, metric, measure } = TERM_VIEWS[key];
+    const value = `${fmt(measure.value(r), measure.digits)}${measure.unit ? ` ${measure.unit}` : ''}`;
+    const extra = key === 'thin' && r.auto?.partElev.length ? ` <span class="muted">(long axes at ${r.auto.partElev.map((e) => `${e.toFixed(0)}°`).join(', ')})</span>` : '';
+    return [metric ?? label, value + extra, measure.title];
+  };
   const rowsHtml: [string, string, string?][] = [
     ['Orientation', `Tilt ${r.tilt}°, azimuth ${r.az}°`],
     ['Top tips', `${lean.words} <span class="muted">(${lean.axes})</span>`],
+    ...(b ? [['Score', `${fmt(state.score.get(r) ?? NaN, 2)}% <span class="muted">(${TERMS.filter((t) => b[t.key] !== 0).map((t) => `${TERM_SHORT[t.key]} ${b[t.key].toFixed(2)}`).join(' + ')})</span>`, 'Weighted cost as a percentage of the important surface: what each measure adds.'] as [string, string, string]] : []),
     ['Support needed', `${fmt(r.support)} mm²`],
     ['Rough overhang', `${fmt(r.rough)} mm²`],
-  ];
-  if (r.auto) {
-    rowsHtml.push(
-      ['Support on important faces', fmt(r.auto.support)],
-      ['Rough overhang on important faces', fmt(r.auto.rough, 0)],
-      ['Stair-stepping on important faces', fmt(r.auto.stair, 0)],
-      ['Thin parts lying flat', `${fmt(r.auto.thinFlat, 2)}${r.auto.partElev.length ? ` <span class="muted">(long axes at ${r.auto.partElev.map((e) => `${e.toFixed(0)}°`).join(', ')})</span>` : ''}`, '0 is upright and 1 is flat.'],
-    );
-  }
-  rowsHtml.push(
-    ['Footprint', `${fmt(r.footprint)} mm²`, 'Flat contact area with the bed.'],
+    ...(r.auto ? TERMS.map((t) => termRow(t.key)) : [termRow('islands'), termRow('footprint'), termRow('height')]),
     [state.settings.baseMode === 'keep' ? 'Bed contact' : 'Bed contact (figure only)', '<span id="contact-line"></span>'],
-    ['Build height', `${fmt(r.height)} mm`],
-  );
-  state.rowSlots.forEach((s, k) => {
-    const f = r.features[k];
-    if (f) rowsHtml.push([`“${state.features[s].name}”`, `support ${fmt(f.support)} mm² · rough ${fmt(f.rough)} mm² · long axis ${fmt(f.longElev, 0)}° · thickness axis ${fmt(f.thickTilt, 0)}°`]);
-  });
-  rowsHtml.push(['Up vector', `<span class="muted">${vecStr(r.u)}</span>`]);
+    ...state.rowSlots.flatMap((s, k): [string, string][] => {
+      const f = r.features[k];
+      return f ? [[`“${state.features[s].name}”`, `support ${fmt(f.support)} mm² · rough ${fmt(f.rough)} mm² · long axis ${fmt(f.longElev, 0)}° · thickness axis ${fmt(f.thickTilt, 0)}°`]] : [];
+    }),
+    ['Up vector', `<span class="muted">${vecStr(r.u)}</span>`],
+  ];
   const metricsTable = `<table class="kv">${rowsHtml.map(([k, v, t]) => `<tr${t ? ` title="${t}"` : ''}><th>${k}</th><td>${v}</td></tr>`).join('')}</table>`;
   host.innerHTML = `
     <div class="slicer">

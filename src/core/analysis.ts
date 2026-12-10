@@ -1,8 +1,14 @@
 // Orientation metrics and the sweep. Pure functions on typed arrays; runs in a worker.
+//
+// prepare() gathers what a sweep needs from the mesh once; evaluate() measures one up vector by
+// composing small kernels (heights, face sums, islands, thin parts, footprint); sweep() evaluates a
+// coarse grid, then a 1° grid around the best seeds. Ranking lives in score.ts.
 
 import type { FaceData, Vec3 } from './mesh';
 import { upVector } from './orient';
 import { buildFootprintIndex, footprintArea, type FootprintIndex } from './footprint';
+import { buildIslandGeometry, islandFinder, vertexWeights, type IslandGeometry, type IslandMesh, type IslandSummary } from './islands';
+import { rank, type Weights, DEFAULT_WEIGHTS } from './score';
 
 export type BaseMode = 'cut' | 'keep';
 
@@ -42,6 +48,12 @@ export const DEFAULT_SETTINGS: Settings = {
   footprintTrim: 0.5,
 };
 
+export interface MeshData {
+  fd: FaceData;
+  vertices: Float32Array;
+  indices: Uint32Array;
+}
+
 export interface FeatureMetrics {
   support: number;
   rough: number;
@@ -49,10 +61,14 @@ export interface FeatureMetrics {
   longElev: number;
   /** asin|T·u| in degrees. */
   thickTilt: number;
+  /** Importance-weighted area of the feature's faces (mm²); the same for every orientation. */
+  area: number;
 }
 
-/** Automatic-importance metrics (present when importance was supplied to prepare()). */
+/** Importance-weighted metrics (present when importance was supplied to prepare()). */
 export interface AutoMetrics {
+  /** Importance-weighted area of every printed face (mm²): the scale scores are measured against. */
+  surface: number;
   /** Σ importance × area over support-needed faces. */
   support: number;
   /** Σ importance × area over rough-overhang faces. */
@@ -64,7 +80,11 @@ export interface AutoMetrics {
    * layer. Layer height only scales the effect, so it doesn't change the ranking.
    */
   stair: number;
-  /** Σ part weight × cos²(long-axis elevation): 1 = every tracked thin part lies flat, 0 = all vertical. */
+  /** Σ importance over the islands' lowest points. */
+  islands: number;
+  /** Σ tracked-part area × cos²(long-axis elevation), mm²: how much thin-part area lies flat. */
+  thin: number;
+  /** thin ÷ total tracked-part area: 0 when every tracked thin part stands upright, 1 when all lie flat. */
   thinFlat: number;
   /** Long-axis elevation of each tracked part, degrees. */
   partElev: number[];
@@ -76,6 +96,8 @@ export interface OrientationResult {
   u: Vec3;
   support: number;
   rough: number;
+  /** Points where the print starts in mid-air (see islands.ts). */
+  islands: number;
   height: number;
   /** Flat area (mm²) left on the bed if the whole mesh, base included, is trimmed flat by footprintTrim. */
   footprint: number;
@@ -84,178 +106,230 @@ export interface OrientationResult {
   auto: AutoMetrics | null;
 }
 
+/** A thin part tracked by Automatic: its long axis and importance-weighted area (mm²). */
+export interface TrackedPart {
+  long: Vec3;
+  area: number;
+}
+
 /** Input for automatic weighting: per-face importance and the thin parts to keep steep. */
 export interface AutoInput {
   weight: Float32Array;
-  parts: { long: Vec3; weight: number }[];
+  parts: TrackedPart[];
 }
 
-export interface Prepared {
+export interface SweepRequest {
   settings: Settings;
-  maxTiltDeg: number;
-  // Candidate faces (non-base, could be a rough overhang for some u within maxTilt).
+  /** Bit k of featureBits[i] is set when face i belongs to feature k. */
+  featureBits?: Uint8Array;
+  features?: FeatureAxes[];
+  auto?: AutoInput | null;
+  /** Faces that can't matter beyond this tilt are left out. */
+  maxTiltDeg?: number;
+}
+
+/**
+ * What a mesh needs for every sweep, whatever the settings: the footprint index, and island
+ * geometry per base choice, built on first use. A worker keeps one per loaded mesh.
+ */
+export interface MeshCache {
+  footprint: FootprintIndex;
+  islands: Map<string, IslandGeometry>;
+}
+
+export const meshCache = (mesh: MeshData): MeshCache => ({
+  footprint: buildFootprintIndex(mesh.vertices, mesh.indices),
+  islands: new Map(),
+});
+
+/** Per-face columns for the faces a sweep looks at. */
+interface FaceColumns {
   n: number;
   nx: Float32Array; ny: Float32Array; nz: Float32Array;
   cx: Float32Array; cy: Float32Array; cz: Float32Array;
   area: Float32Array;
   feat: Uint8Array;
-  // Vertices that define the lowest point and build height.
-  vx: Float32Array; vy: Float32Array; vz: Float32Array;
-  features: FeatureAxes[];
-  /** Importance per candidate face (null when no auto input). */
+  /** Importance per face (null without auto input). */
   imp: Float32Array | null;
   /** Importance for stair-stepping: as imp, but 0 on base faces even when the base is kept. */
   stairImp: Float32Array | null;
-  autoParts: { long: Vec3; weight: number }[];
+}
+
+export interface Prepared {
+  settings: Settings;
+  maxTiltDeg: number;
+  faces: FaceColumns;
+  /** Printed vertices (ids and positions): they set the lowest point and build height. */
+  vid: Uint32Array;
+  vx: Float32Array; vy: Float32Array; vz: Float32Array;
+  /** Height of every vertex along the current up vector (scratch, filled by evaluate). */
+  h: Float32Array;
+  features: FeatureAxes[];
+  featureArea: number[];
+  auto: { parts: TrackedPart[]; surface: number } | null;
   footprint: FootprintIndex;
+  islands: (h: Float32Array, floor: number, u: Vec3) => IslandSummary;
 }
 
 const D2R = Math.PI / 180;
 /** Up-facing faces within 1° of flat print as a single top layer, with no steps. */
 const FLAT_COS = Math.cos(1 * D2R);
 
+/** Base faces (centroid at or below the base top), whether or not they're cut off. */
+const baseFaces = (fd: FaceData, s: Settings): Uint8Array =>
+  s.baseTop === null ? new Uint8Array(fd.count) : Uint8Array.from(fd.cz, (z) => (z <= s.baseTop! ? 1 : 0));
+
+/** Faces that are printed: everything but the base, when it's cut off. */
+const printedFaces = (fd: FaceData, s: Settings, base: Uint8Array): Uint8Array =>
+  s.baseMode === 'keep' ? Uint8Array.from(fd.area, (a) => (a > 0 ? 1 : 0)) : Uint8Array.from(fd.area, (a, i) => (a > 0 && !base[i] ? 1 : 0));
+
 /**
- * Select the faces and vertices a sweep needs. `featureBits[i]` has bit k set if face i
- * belongs to feature k.
+ * Faces that can matter for some u within maxTilt of +Z: a rough overhang needs its normal within
+ * rough + maxTilt of −Z; stair-stepping (auto only) needs an upward face within stairDeg + maxTilt of +Z.
  */
-export function prepare(
-  fd: FaceData,
-  vertices: Float32Array,
-  indices: Uint32Array,
-  featureBits: Uint8Array,
-  features: FeatureAxes[],
-  settings: Settings,
-  maxTiltDeg = 61,
-  auto: AutoInput | null = null,
-): Prepared {
-  const useBase = settings.baseMode === 'keep' || settings.baseTop === null;
-  const top = settings.baseTop ?? -Infinity;
-  const isBase = (i: number) => !useBase && fd.cz[i] <= top;
-  // Stair-stepping ignores the base in both modes.
-  const isGeomBase = (i: number) => settings.baseTop !== null && fd.cz[i] <= top;
-  // A face can be a rough overhang for some u within maxTilt of +Z only if the angle
-  // between its normal and -Z is below rough + maxTilt.
-  const limit = Math.min(180, settings.roughDeg + maxTiltDeg + 1) * D2R;
-  const nzMax = -Math.cos(limit); // n·(-z) > cos(limit)  <=>  nz < -cos(limit)
-  const nzStair = Math.cos(Math.min(180, settings.stairDeg + maxTiltDeg + 1) * D2R);
-  let n = 0;
-  const keep = new Uint8Array(fd.count);
-  for (let i = 0; i < fd.count; i++) {
-    if (isBase(i) || fd.area[i] === 0) continue;
-    // Stair-stepping (auto only) needs upward faces that can be within stairDeg of flat.
-    if (fd.nz[i] < nzMax || (auto && fd.nz[i] > nzStair)) { keep[i] = 1; n++; }
-  }
-  const p: Prepared = {
-    settings, maxTiltDeg, n,
-    nx: new Float32Array(n), ny: new Float32Array(n), nz: new Float32Array(n),
-    cx: new Float32Array(n), cy: new Float32Array(n), cz: new Float32Array(n),
-    area: new Float32Array(n), feat: new Uint8Array(n),
-    vx: new Float32Array(0), vy: new Float32Array(0), vz: new Float32Array(0),
-    features,
-    imp: auto ? new Float32Array(n) : null,
-    stairImp: auto ? new Float32Array(n) : null,
-    autoParts: auto?.parts ?? [],
-    footprint: buildFootprintIndex(vertices, indices),
+function faceColumns(fd: FaceData, printed: Uint8Array, base: Uint8Array, s: Settings, maxTiltDeg: number, featureBits: Uint8Array | undefined, auto: AutoInput | null): FaceColumns {
+  const nzRough = -Math.cos(Math.min(180, s.roughDeg + maxTiltDeg + 1) * D2R);
+  const nzStair = Math.cos(Math.min(180, s.stairDeg + maxTiltDeg + 1) * D2R);
+  const ids = Uint32Array.from({ length: fd.count }, (_, i) => i).filter((i) => printed[i] && (fd.nz[i] < nzRough || (auto !== null && fd.nz[i] > nzStair)));
+  const pick = <T extends Float32Array | Uint8Array>(src: ArrayLike<number>, make: (n: number) => T): T => {
+    const out = make(ids.length);
+    ids.forEach((i, j) => { out[j] = src[i]; });
+    return out;
   };
-  let j = 0;
-  for (let i = 0; i < fd.count; i++) {
-    if (!keep[i]) continue;
-    p.nx[j] = fd.nx[i]; p.ny[j] = fd.ny[i]; p.nz[j] = fd.nz[i];
-    p.cx[j] = fd.cx[i]; p.cy[j] = fd.cy[i]; p.cz[j] = fd.cz[i];
-    p.area[j] = fd.area[i]; p.feat[j] = featureBits[i] ?? 0;
-    if (p.imp && auto) p.imp[j] = auto.weight[i];
-    if (p.stairImp && auto) p.stairImp[j] = isGeomBase(i) ? 0 : auto.weight[i];
-    j++;
-  }
-  // Vertices of included (non-base) faces.
-  const nv = vertices.length / 3;
-  const used = new Uint8Array(nv);
-  let cnt = 0;
-  for (let f = 0; f < fd.count; f++) {
-    if (isBase(f)) continue;
-    for (let k = 0; k < 3; k++) {
-      const v = indices[f * 3 + k];
-      if (!used[v]) { used[v] = 1; cnt++; }
-    }
-  }
-  p.vx = new Float32Array(cnt); p.vy = new Float32Array(cnt); p.vz = new Float32Array(cnt);
-  j = 0;
-  for (let v = 0; v < nv; v++) {
-    if (!used[v]) continue;
-    p.vx[j] = vertices[v * 3]; p.vy[j] = vertices[v * 3 + 1]; p.vz[j] = vertices[v * 3 + 2];
-    j++;
-  }
-  return p;
+  const f32 = (src: ArrayLike<number>) => pick(src, (n) => new Float32Array(n));
+  return {
+    n: ids.length,
+    nx: f32(fd.nx), ny: f32(fd.ny), nz: f32(fd.nz),
+    cx: f32(fd.cx), cy: f32(fd.cy), cz: f32(fd.cz),
+    area: f32(fd.area),
+    feat: pick(featureBits ?? new Uint8Array(fd.count), (n) => new Uint8Array(n)),
+    imp: auto ? f32(auto.weight) : null,
+    stairImp: auto ? f32(auto.weight.map((w, i) => (base[i] ? 0 : w))) : null,
+  };
 }
 
-export function evaluate(p: Prepared, tilt: number, az: number, refined = false): OrientationResult {
-  const u = upVector(tilt, az);
-  const [ux, uy, uz] = u;
+/** Select the faces and vertices a sweep needs, and the island finder for its base choice. */
+export function prepare(mesh: MeshData, req: SweepRequest, cache: MeshCache = meshCache(mesh)): Prepared {
+  const { fd, vertices, indices } = mesh;
+  const { settings, featureBits, features = [], auto = null, maxTiltDeg = 61 } = req;
+  const base = baseFaces(fd, settings);
+  const printed = printedFaces(fd, settings, base);
+  const nv = vertices.length / 3;
+  const used = new Uint8Array(nv);
+  printed.forEach((p, f) => { if (p) used[indices[f * 3]] = used[indices[f * 3 + 1]] = used[indices[f * 3 + 2]] = 1; });
+  const vid = Uint32Array.from({ length: nv }, (_, v) => v).filter((v) => used[v]);
+  const coord = (k: number) => Float32Array.from(vid, (v) => vertices[v * 3 + k]);
+  const islandMesh: IslandMesh = { fd, vertices, indices, printed, cut: settings.baseMode === 'cut' ? base : null };
+  const key = `${settings.baseMode}|${settings.baseTop}|${maxTiltDeg}`;
+  if (!cache.islands.has(key)) cache.islands.set(key, buildIslandGeometry(islandMesh, maxTiltDeg));
+  const weightedArea = (inFace: (f: number) => boolean) =>
+    fd.area.reduce((s, a, f) => (printed[f] && inFace(f) ? s + a * (auto ? auto.weight[f] : 1) : s), 0);
+  return {
+    settings, maxTiltDeg,
+    faces: faceColumns(fd, printed, base, settings, maxTiltDeg, featureBits, auto),
+    vid, vx: coord(0), vy: coord(1), vz: coord(2),
+    h: new Float32Array(nv),
+    features,
+    featureArea: features.map((_, k) => weightedArea((f) => ((featureBits?.[f] ?? 0) & (1 << k)) !== 0)),
+    auto: auto && { parts: auto.parts, surface: weightedArea(() => true) },
+    footprint: cache.footprint,
+    islands: islandFinder(cache.islands.get(key)!, vertexWeights(islandMesh, auto?.weight ?? null)),
+  };
+}
+
+// ---------- evaluate: one up vector ----------
+
+/** Heights of the printed vertices along u (written to p.h), and their range. */
+function heights(p: Prepared, [ux, uy, uz]: Vec3): { lo: number; hi: number } {
+  const { vid, vx, vy, vz, h } = p;
   let lo = Infinity, hi = -Infinity;
-  const { vx, vy, vz } = p;
-  for (let i = 0; i < vx.length; i++) {
-    const h = vx[i] * ux + vy[i] * uy + vz[i] * uz;
-    if (h < lo) lo = h;
-    if (h > hi) hi = h;
+  for (let j = 0; j < vid.length; j++) {
+    const z = vx[j] * ux + vy[j] * uy + vz[j] * uz;
+    h[vid[j]] = z;
+    if (z < lo) lo = z;
+    if (z > hi) hi = z;
   }
-  const cut = lo + p.settings.bedExclusion;
+  return { lo, hi };
+}
+
+interface FaceSums {
+  support: number; rough: number;
+  wSupport: number; wRough: number; wStair: number;
+  featSupport: number[]; featRough: number[];
+}
+
+/**
+ * Area sums over the faces above `floor`. A downward face's slope is θ = arccos(−n·u) from
+ * horizontal: it needs support when θ < supportDeg and is a rough overhang when θ < roughDeg.
+ * An upward face flatter than stairDeg (but not flat) is stair-stepped.
+ */
+function faceSums(p: Prepared, [ux, uy, uz]: Vec3, floor: number): FaceSums {
+  const { n, nx, ny, nz, cx, cy, cz, area, feat, imp, stairImp } = p.faces;
   const cs = Math.cos(p.settings.supportDeg * D2R);
   const cr = Math.cos(p.settings.roughDeg * D2R);
   const cst = Math.cos(p.settings.stairDeg * D2R);
-  let support = 0, rough = 0, wSupport = 0, wRough = 0, wStair = 0;
-  const imp = p.imp, stairImp = p.stairImp;
   const nf = p.features.length;
-  const fs = [0, 0, 0], fr = [0, 0, 0];
-  const { nx, ny, nz, cx, cy, cz, area, feat } = p;
-  for (let i = 0; i < p.n; i++) {
-    // theta = arccos(-n·u) is the face's slope from horizontal; it is a downward face
-    // when n·u < 0. theta < T  <=>  -n·u > cos T.
+  const featSupport = new Array<number>(nf).fill(0), featRough = new Array<number>(nf).fill(0);
+  let support = 0, rough = 0, wSupport = 0, wRough = 0, wStair = 0;
+  for (let i = 0; i < n; i++) {
     const d = nx[i] * ux + ny[i] * uy + nz[i] * uz;
-    const m = -d;
-    const roughFace = m > 0 && m > cr;
-    if (!roughFace && !(stairImp && d > cst)) continue;
-    if (cx[i] * ux + cy[i] * uy + cz[i] * uz <= cut) continue;
+    const roughFace = -d > cr;
+    const stairFace = stairImp !== null && d > cst && d < FLAT_COS;
+    if (!roughFace && !stairFace) continue;
+    if (cx[i] * ux + cy[i] * uy + cz[i] * uz <= floor) continue;
     const a = area[i];
-    if (!roughFace) {
-      if (stairImp && d > cst && d < FLAT_COS) wStair += a * stairImp[i];
-      continue;
-    }
+    if (stairFace) { wStair += a * stairImp![i]; continue; }
+    const sup = -d > cs;
     rough += a;
-    const sup = m > cs;
     if (sup) support += a;
     if (imp) {
-      const wa = a * imp[i];
-      wRough += wa;
-      if (sup) wSupport += wa;
+      wRough += a * imp[i];
+      if (sup) wSupport += a * imp[i];
     }
-    const f = feat[i];
-    if (f) {
-      for (let k = 0; k < nf; k++) {
-        if (f & (1 << k)) {
-          fr[k] += a;
-          if (sup) fs[k] += a;
-        }
-      }
+    for (let k = 0, f = feat[i]; f && k < nf; k++) {
+      if (!(f & (1 << k))) continue;
+      featRough[k] += a;
+      if (sup) featSupport[k] += a;
     }
   }
-  const features: FeatureMetrics[] = p.features.map((ax, k) => ({
-    support: fs[k],
-    rough: fr[k],
-    longElev: Math.asin(Math.min(1, Math.abs(ax.long[0] * ux + ax.long[1] * uy + ax.long[2] * uz))) / D2R,
-    thickTilt: Math.asin(Math.min(1, Math.abs(ax.thick[0] * ux + ax.thick[1] * uy + ax.thick[2] * uz))) / D2R,
+  return { support, rough, wSupport, wRough, wStair, featSupport, featRough };
+}
+
+/** asin|a·u| in degrees: how steeply axis a stands. */
+const elevation = (a: Vec3, u: Vec3) => Math.asin(Math.min(1, Math.abs(a[0] * u[0] + a[1] * u[1] + a[2] * u[2]))) / D2R;
+
+export function evaluate(p: Prepared, tilt: number, az: number, refined = false): OrientationResult {
+  const u = upVector(tilt, az);
+  const { lo, hi } = heights(p, u);
+  const floor = lo + p.settings.bedExclusion;
+  const sums = faceSums(p, u, floor);
+  const islands = p.islands(p.h, floor, u);
+  const features = p.features.map((ax, k): FeatureMetrics => ({
+    support: sums.featSupport[k],
+    rough: sums.featRough[k],
+    longElev: elevation(ax.long, u),
+    thickTilt: elevation(ax.thick, u),
+    area: p.featureArea[k],
   }));
-  let auto: AutoMetrics | null = null;
-  if (imp) {
-    let thinFlat = 0;
-    const partElev = p.autoParts.map((ap) => {
-      const s = Math.min(1, Math.abs(ap.long[0] * ux + ap.long[1] * uy + ap.long[2] * uz));
-      thinFlat += ap.weight * (1 - s * s); // cos² of elevation
-      return Math.asin(s) / D2R;
-    });
-    auto = { support: wSupport, rough: wRough, stair: wStair, thinFlat, partElev };
-  }
-  const footprint = footprintArea(p.footprint, u, p.settings.footprintTrim);
-  return { tilt, az, u, support, rough, height: hi - lo, footprint, features, refined, auto };
+  const auto = p.auto && ((): AutoMetrics => {
+    const partElev = p.auto!.parts.map((part) => elevation(part.long, u));
+    const flat = (e: number) => Math.cos(e * D2R) ** 2;
+    const thin = p.auto!.parts.reduce((s, part, k) => s + part.area * flat(partElev[k]), 0);
+    const tracked = p.auto!.parts.reduce((s, part) => s + part.area, 0);
+    return {
+      surface: p.auto!.surface,
+      support: sums.wSupport, rough: sums.wRough, stair: sums.wStair,
+      islands: islands.weighted,
+      thin, thinFlat: tracked > 0 ? thin / tracked : 0, partElev,
+    };
+  })();
+  return {
+    tilt, az, u,
+    support: sums.support, rough: sums.rough, islands: islands.count,
+    height: hi - lo,
+    footprint: footprintArea(p.footprint, u, p.settings.footprintTrim),
+    features, refined, auto,
+  };
 }
 
 /** Per-face class for display: 0 fine, 1 rough overhang, 2 support needed, 3 base (excluded). */
@@ -266,163 +340,26 @@ export function classifyFaces(
   settings: Settings,
   u: Vec3,
 ): Uint8Array {
-  const useBase = settings.baseMode === 'keep' || settings.baseTop === null;
-  const top = settings.baseTop ?? -Infinity;
-  const out = new Uint8Array(fd.count);
+  const base = baseFaces(fd, settings);
+  const printed = printedFaces(fd, settings, base);
   const [ux, uy, uz] = u;
   let lo = Infinity;
-  for (let f = 0; f < fd.count; f++) {
-    const base = !useBase && fd.cz[f] <= top;
-    if (base) { out[f] = 3; continue; }
+  printed.forEach((p, f) => {
+    if (!p) return;
     for (let k = 0; k < 3; k++) {
       const v = indices[f * 3 + k] * 3;
-      const h = vertices[v] * ux + vertices[v + 1] * uy + vertices[v + 2] * uz;
-      if (h < lo) lo = h;
+      lo = Math.min(lo, vertices[v] * ux + vertices[v + 1] * uy + vertices[v + 2] * uz);
     }
-  }
-  const cut = lo + settings.bedExclusion;
+  });
+  const floor = lo + settings.bedExclusion;
   const cs = Math.cos(settings.supportDeg * D2R);
   const cr = Math.cos(settings.roughDeg * D2R);
-  for (let f = 0; f < fd.count; f++) {
-    if (out[f] === 3) continue;
+  return Uint8Array.from({ length: fd.count }, (_, f) => {
+    if (!printed[f]) return base[f] ? 3 : 0;
     const m = -(fd.nx[f] * ux + fd.ny[f] * uy + fd.nz[f] * uz);
-    if (m <= 0 || m <= cr) continue;
-    if (fd.cx[f] * ux + fd.cy[f] * uy + fd.cz[f] * uz <= cut) continue;
-    out[f] = m > cs ? 2 : 1;
-  }
-  return out;
-}
-
-// ---------- ranking ----------
-
-export interface Weights {
-  /**
-   * 'auto' = Automatic: the app ranks with DEFAULT_WEIGHTS and shows no controls. 'weighted' =
-   * Manual: the same measures with the user's weights, plus build height and per-feature
-   * terms. Both score the same way; only who picks the weights differs.
-   */
-  mode: 'weighted' | 'auto';
-  /** Weight on build height. */
-  height: number;
-  /** Per feature: weight on long-axis steepness (90° − elevation). */
-  featureElev: number[];
-  /** Per feature: weight on the feature's support-needed area. */
-  featureSupport: number[];
-  /** Weight on importance-weighted support-needed area. */
-  autoSupport: number;
-  /** Weight on importance-weighted rough-overhang area. */
-  autoRough: number;
-  /** Weight on importance-weighted stair-stepping. */
-  autoStair: number;
-  /** Weight on how flat the tracked thin parts lie. */
-  autoThin: number;
-  /** Weight on the footprint shortfall, max(0, 1 − footprint / footprintMin). */
-  autoFootprint: number;
-  /** Footprint (mm²) at or above which there is no penalty. */
-  footprintMin: number;
-}
-
-export const DEFAULT_WEIGHTS: Weights = {
-  mode: 'auto',
-  height: 0,
-  featureElev: [0, 0, 0],
-  featureSupport: [0, 0, 0],
-  autoSupport: 1,
-  autoRough: 0.5,
-  autoStair: 0.5,
-  autoThin: 1,
-  // Off: tree supports and the slicer's automatic support painting hold tilted prints down.
-  autoFootprint: 0,
-  footprintMin: 10,
-};
-
-/** Auto's ★: metric differences under this fraction of the metric's spread count as ties. */
-export const PARETO_TIE_STEP = 0.05;
-
-/** 0 when the footprint reaches the minimum, rising linearly to 1 at no flat contact. */
-export function footprintShortfall(footprint: number, min: number): number {
-  return min > 0 ? Math.max(0, 1 - footprint / min) : 0;
-}
-
-/**
- * Weighted score (lower is better). Area metrics and height are min-max normalised across `rows`;
- * thin flatness and the footprint shortfall are already 0–1. Until rows carry importance-based
- * metrics, rows score by plain support area.
- */
-export function scores(rows: OrientationResult[], w: Weights): number[] {
-  if (rows.length === 0) return [];
-  if (!rows.every((r) => r.auto)) return rows.map((r) => r.support);
-  const range = (vals: number[]) => {
-    const lo = Math.min(...vals), hi = Math.max(...vals);
-    return (v: number) => (hi > lo ? (v - lo) / (hi - lo) : 0);
-  };
-  const as = range(rows.map((r) => r.auto!.support));
-  const ar = range(rows.map((r) => r.auto!.rough));
-  const at = range(rows.map((r) => r.auto!.stair));
-  const nh = range(rows.map((r) => r.height));
-  const nf = rows[0].features.length;
-  const ne = Array.from({ length: nf }, (_, k) => range(rows.map((r) => 90 - r.features[k].longElev)));
-  const nfs = Array.from({ length: nf }, (_, k) => range(rows.map((r) => r.features[k].support)));
-  return rows.map((r) => {
-    const a = r.auto!;
-    let s = w.autoSupport * as(a.support) + w.autoRough * ar(a.rough) + w.autoStair * at(a.stair) + w.autoThin * a.thinFlat
-      + w.autoFootprint * footprintShortfall(r.footprint, w.footprintMin) + w.height * nh(r.height);
-    for (let k = 0; k < nf; k++) s += (w.featureElev[k] ?? 0) * ne[k](90 - r.features[k].longElev) + (w.featureSupport[k] ?? 0) * nfs[k](r.features[k].support);
-    return s;
+    if (m <= cr || fd.cx[f] * ux + fd.cy[f] * uy + fd.cz[f] * uz <= floor) return 0;
+    return m > cs ? 2 : 1;
   });
-}
-
-export function rank(rows: OrientationResult[], w: Weights): OrientationResult[] {
-  const s = scores(rows, w);
-  return rows.map((r, i) => [r, s[i]] as const).sort((a, b) => a[1] - b[1]).map((x) => x[0]);
-}
-
-/**
- * Pareto front. With importance-based metrics: minimise each scored measure with a nonzero
- * weight: importance-weighted support, rough, and stair-stepping, thin-part flatness, footprint
- * shortfall, build height, and each feature's long-axis steepness and support area. Using the
- * shortfall rather than raw footprint means footprint above the minimum is not a trade-off.
- * Without them (before part analysis): minimise plain support and rough, maximise each feature's
- * long-axis elevation.
- *
- * Near-ties: the continuous metrics vary smoothly with angle, so almost every row is slightly
- * better than the rest at something and the exact front is most rows. So, in score order, a
- * front row is kept only if no row already kept is within `tieStep` × the metric's spread of it,
- * or better, on every metric. The top-scoring row is always kept.
- */
-export function paretoFront(rows: OrientationResult[], w: Weights, tieStep?: number): boolean[] {
-  const auto = rows.length > 0 && rows.every((r) => r.auto);
-  const step = tieStep ?? (auto ? PARETO_TIE_STEP : 0);
-  const obj = rows.map((r) => {
-    if (!auto) return [r.support, r.rough, ...r.features.map((f) => -f.longElev)];
-    const o: number[] = [];
-    if (w.autoSupport > 0) o.push(r.auto!.support);
-    if (w.autoRough > 0) o.push(r.auto!.rough);
-    if (w.autoStair > 0) o.push(r.auto!.stair);
-    if (w.autoThin > 0) o.push(r.auto!.thinFlat);
-    if (w.autoFootprint > 0) o.push(footprintShortfall(r.footprint, w.footprintMin));
-    if (w.height > 0) o.push(r.height);
-    r.features.forEach((f, k) => {
-      if ((w.featureElev[k] ?? 0) > 0) o.push(-f.longElev);
-      if ((w.featureSupport[k] ?? 0) > 0) o.push(f.support);
-    });
-    return o;
-  });
-  const front = obj.map((a, i) =>
-    !obj.some((b, j) => j !== i && b.every((x, k) => x <= a[k] + 1e-9) && b.some((x, k) => x < a[k] - 1e-9)),
-  );
-  if (!auto || !(step > 0)) return front;
-  const eps = obj[0].map((_, k) => step * (Math.max(...obj.map((o) => o[k])) - Math.min(...obj.map((o) => o[k]))));
-  const s = scores(rows, w);
-  const order = rows.map((_, i) => i).filter((i) => front[i]).sort((a, b) => s[a] - s[b]);
-  const kept: number[] = [];
-  const out = rows.map(() => false);
-  for (const i of order) {
-    if (kept.some((j) => obj[j].every((x, k) => x <= obj[i][k] + eps[k]))) continue;
-    kept.push(i);
-    out[i] = true;
-  }
-  return out;
 }
 
 // ---------- sweep ----------
@@ -437,55 +374,57 @@ export interface SweepOptions {
 
 export const DEFAULT_SWEEP: SweepOptions = { tiltMax: 60, tiltStep: 5, azStep: 15, refineTop: 5, weights: DEFAULT_WEIGHTS };
 
-export function coarseGrid(o: SweepOptions): [number, number][] {
-  const out: [number, number][] = [[0, 0]];
-  for (let t = o.tiltStep; t <= o.tiltMax + 1e-9; t += o.tiltStep)
-    for (let a = 0; a < 360 - 1e-9; a += o.azStep) out.push([t, a]);
-  return out;
+const range = (from: number, to: number, step = 1): number[] =>
+  Array.from({ length: Math.max(0, Math.floor((to - from) / step + 1e-9) + 1) }, (_, i) => from + i * step);
+
+/** Tilt 0 once, then every tiltStep × azStep up to tiltMax. */
+export const coarseGrid = (o: SweepOptions): [number, number][] => [
+  [0, 0],
+  ...range(o.tiltStep, o.tiltMax, o.tiltStep).flatMap((t) => range(0, 360 - o.azStep, o.azStep).map((a): [number, number] => [t, a])),
+];
+
+/** 1° neighbourhood around a coarse result: ±3° tilt, ±8° azimuth (all azimuths at ~1° of arc near tilt 0). */
+export function refineGrid([t0, a0]: [number, number], o: SweepOptions): [number, number][] {
+  const dt = Math.ceil(o.tiltStep / 2), da = Math.ceil(o.azStep / 2);
+  const wrap = (a: number) => ((a % 360) + 360) % 360;
+  return range(Math.max(0, t0 - dt), Math.min(o.tiltMax, t0 + dt)).flatMap((t): [number, number][] =>
+    t === 0 ? [[0, 0]]
+    : t0 <= o.tiltStep ? range(0, 359, Math.max(1, Math.round(1 / Math.sin(t * D2R)))).map((a): [number, number] => [t, a])
+    : range(a0 - da, a0 + da).map((a): [number, number] => [t, wrap(a)]),
+  );
 }
 
-/** 1° neighbourhood around a coarse result: ±3° tilt, ±8° azimuth (all azimuths near tilt 0). */
-export function refineGrid(seed: [number, number], o: SweepOptions): [number, number][] {
-  const [t0, a0] = seed;
-  const out: [number, number][] = [];
-  const dt = Math.ceil(o.tiltStep / 2);
-  const da = Math.ceil(o.azStep / 2);
-  for (let t = Math.max(0, t0 - dt); t <= Math.min(o.tiltMax, t0 + dt); t++) {
-    if (t === 0) { out.push([0, 0]); continue; }
-    if (t0 <= o.tiltStep) {
-      // Near vertical the azimuth grid is dense in arc length; sweep all azimuths at ~1° arc.
-      const step = Math.max(1, Math.round(1 / Math.sin(t * D2R)));
-      for (let a = 0; a < 360; a += step) out.push([t, a]);
-    } else {
-      for (let a = a0 - da; a <= a0 + da; a++) out.push([t, ((a % 360) + 360) % 360]);
-    }
+/**
+ * The sweep, one evaluation per step: the coarse grid, then the 1° grid around the best
+ * `refineTop` seeds under `o.weights`. Each step yields progress; the rows are the return value.
+ * A caller can stop between steps, which is how a worker drops a sweep that a newer one replaced.
+ */
+export function* sweepSteps(p: Prepared, o: SweepOptions = DEFAULT_SWEEP): Generator<{ done: number; total: number }, OrientationResult[]> {
+  const key = ([t, a]: [number, number]) => `${t}|${a}`;
+  const coarse = coarseGrid(o);
+  const rows: OrientationResult[] = [];
+  let total = coarse.length + o.refineTop * 120; // an estimate until the refinement is known
+  for (const [t, a] of coarse) {
+    rows.push(evaluate(p, t, a));
+    yield { done: rows.length, total };
   }
-  return out;
+  const seen = new Set(coarse.map(key));
+  const todo = rank(rows, o.weights)
+    .slice(0, o.refineTop)
+    .flatMap((s) => refineGrid([s.tilt, s.az], o))
+    .filter((ta) => !seen.has(key(ta)) && seen.add(key(ta)));
+  total = coarse.length + todo.length;
+  for (const [t, a] of todo) {
+    rows.push(evaluate(p, t, a, true));
+    yield { done: rows.length, total };
+  }
+  return rows;
 }
 
 export function sweep(p: Prepared, o: SweepOptions = DEFAULT_SWEEP, onProgress?: (done: number, total: number) => void): OrientationResult[] {
-  const coarse = coarseGrid(o);
-  const results = new Map<string, OrientationResult>();
-  const key = (t: number, a: number) => `${t}|${a}`;
-  let done = 0;
-  const estTotal = coarse.length + o.refineTop * 120;
-  for (const [t, a] of coarse) {
-    results.set(key(t, a), evaluate(p, t, a));
-    if (++done % 16 === 0) onProgress?.(done, estTotal);
+  const steps = sweepSteps(p, o);
+  for (let step = steps.next(); ; step = steps.next()) {
+    if (step.done) return step.value;
+    if (step.value.done % 16 === 0) onProgress?.(step.value.done, step.value.total);
   }
-  const seeds = rank([...results.values()], o.weights).slice(0, o.refineTop);
-  const todo: [number, number][] = [];
-  const seen = new Set(results.keys());
-  for (const s of seeds)
-    for (const [t, a] of refineGrid([s.tilt, s.az], o)) {
-      const k = key(t, a);
-      if (!seen.has(k)) { seen.add(k); todo.push([t, a]); }
-    }
-  const total = coarse.length + todo.length;
-  for (const [t, a] of todo) {
-    results.set(key(t, a), evaluate(p, t, a, true));
-    if (++done % 16 === 0) onProgress?.(done, total);
-  }
-  onProgress?.(total, total);
-  return [...results.values()];
 }

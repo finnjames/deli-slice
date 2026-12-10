@@ -200,3 +200,56 @@ export function raycast(
   out.tri = bestTri;
   return out;
 }
+
+/**
+ * Generalised winding number of the triangles with `accept(tri)` around a point: the signed count
+ * of crossings along the ray origin + t·dir, t > 0, +1 where the ray leaves through a face (its
+ * normal points along the ray) and −1 where it enters. With outward winding it is the number of
+ * accepted closed shells that contain the point, so it is 0 outside them all.
+ */
+export function windingAlong(
+  bvh: BVH,
+  ox: number, oy: number, oz: number,
+  dx: number, dy: number, dz: number,
+  accept: (tri: number) => boolean,
+  fnx: Float32Array, fny: Float32Array, fnz: Float32Array,
+): number {
+  const { bounds, first, count, tris, order } = bvh;
+  const ix = 1 / (dx || 1e-30), iy = 1 / (dy || 1e-30), iz = 1 / (dz || 1e-30);
+  const stack = [0];
+  let winding = 0;
+  while (stack.length) {
+    const node = stack.pop()!;
+    const b = node * 6;
+    let t0 = (bounds[b] - ox) * ix, t1 = (bounds[b + 3] - ox) * ix;
+    let lo = Math.min(t0, t1), hi = Math.max(t0, t1);
+    t0 = (bounds[b + 1] - oy) * iy; t1 = (bounds[b + 4] - oy) * iy;
+    lo = Math.max(lo, Math.min(t0, t1)); hi = Math.min(hi, Math.max(t0, t1));
+    t0 = (bounds[b + 2] - oz) * iz; t1 = (bounds[b + 5] - oz) * iz;
+    lo = Math.max(lo, Math.min(t0, t1)); hi = Math.min(hi, Math.max(t0, t1));
+    if (hi < lo || hi < 0) continue;
+    const c = count[node];
+    if (c === 0) { stack.push(first[node], first[node] + 1); continue; }
+    for (let s = first[node]; s < first[node] + c; s++) {
+      const tri = order[s];
+      if (!accept(tri)) continue;
+      const o = s * 9;
+      const ax = tris[o], ay = tris[o + 1], az = tris[o + 2];
+      const e1x = tris[o + 3] - ax, e1y = tris[o + 4] - ay, e1z = tris[o + 5] - az;
+      const e2x = tris[o + 6] - ax, e2y = tris[o + 7] - ay, e2z = tris[o + 8] - az;
+      const px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x;
+      const det = e1x * px + e1y * py + e1z * pz;
+      if (det > -1e-12 && det < 1e-12) continue;
+      const inv = 1 / det;
+      const sx = ox - ax, sy = oy - ay, sz = oz - az;
+      const u = (sx * px + sy * py + sz * pz) * inv;
+      if (u < 0 || u > 1) continue;
+      const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
+      const v = (dx * qx + dy * qy + dz * qz) * inv;
+      if (v < 0 || u + v > 1) continue;
+      if ((e2x * qx + e2y * qy + e2z * qz) * inv <= 0) continue;
+      winding += fnx[tri] * dx + fny[tri] * dy + fnz[tri] * dz > 0 ? 1 : -1;
+    }
+  }
+  return winding;
+}

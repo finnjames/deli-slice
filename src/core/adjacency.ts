@@ -65,3 +65,65 @@ export function buildAdjacency(vertices: Float32Array, indices: Uint32Array): Ad
   }
   return { offsets, nbrs, edgeLen };
 }
+
+/** Vertex graph through shared edges, in CSR form: the neighbours of v are nbrs[offsets[v] .. offsets[v+1]). */
+export interface VertexGraph {
+  offsets: Uint32Array;
+  nbrs: Uint32Array;
+}
+
+/** Vertices joined by an edge of a face with `keep(f)`, each edge once in each direction. */
+export function buildVertexGraph(indices: Uint32Array, vertexCount: number, keep: (f: number) => boolean = () => true): VertexGraph {
+  const nf = indices.length / 3;
+  // Each undirected edge once, keyed lo·n + hi, then sorted so duplicates sit together.
+  const keys: number[] = [];
+  for (let f = 0; f < nf; f++) {
+    if (!keep(f)) continue;
+    for (let k = 0; k < 3; k++) {
+      const a = indices[f * 3 + k], b = indices[f * 3 + ((k + 1) % 3)];
+      keys.push(a < b ? a * vertexCount + b : b * vertexCount + a);
+    }
+  }
+  return graphFromKeys(keys, vertexCount);
+}
+
+/** Graph of the given undirected edges (duplicates allowed). */
+export const edgeGraph = (edges: [number, number][], vertexCount: number): VertexGraph =>
+  graphFromKeys(edges.map(([a, b]) => (a < b ? a * vertexCount + b : b * vertexCount + a)), vertexCount);
+
+/** Graph from undirected edge keys lo·n + hi. */
+function graphFromKeys(keys: number[], vertexCount: number): VertexGraph {
+  const sorted = Float64Array.from(keys).sort();
+  const edges = sorted.filter((k, i) => i === 0 || k !== sorted[i - 1]);
+  const ends = (k: number): [number, number] => { const a = Math.floor(k / vertexCount); return [a, k - a * vertexCount]; };
+  const offsets = new Uint32Array(vertexCount + 1);
+  for (const k of edges) { const [a, b] = ends(k); offsets[a + 1]++; offsets[b + 1]++; }
+  for (let v = 0; v < vertexCount; v++) offsets[v + 1] += offsets[v];
+  const fill = offsets.slice(0, vertexCount);
+  const nbrs = new Uint32Array(offsets[vertexCount]);
+  for (const k of edges) { const [a, b] = ends(k); nbrs[fill[a]++] = b; nbrs[fill[b]++] = a; }
+  return { offsets, nbrs };
+}
+
+/** Connected component of each vertex (-1 for vertices with no edges) and the number of components. */
+export function vertexComponents(g: VertexGraph): { id: Int32Array; count: number } {
+  const n = g.offsets.length - 1;
+  const id = new Int32Array(n).fill(-1);
+  const stack = new Uint32Array(n);
+  let count = 0;
+  for (let s = 0; s < n; s++) {
+    if (id[s] >= 0 || g.offsets[s + 1] === g.offsets[s]) continue;
+    let top = 0;
+    stack[top++] = s;
+    id[s] = count;
+    while (top) {
+      const v = stack[--top];
+      for (let k = g.offsets[v]; k < g.offsets[v + 1]; k++) {
+        const w = g.nbrs[k];
+        if (id[w] < 0) { id[w] = count; stack[top++] = w; }
+      }
+    }
+    count++;
+  }
+  return { id, count };
+}
