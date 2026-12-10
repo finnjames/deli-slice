@@ -210,7 +210,13 @@ input[type='range']:focus-visible { outline: 2px solid var(--link); outline-offs
 #side h3 {
   margin: 4px 0 8px; font-size: 1rem; font-weight: var(--fw-bold); text-transform: uppercase; letter-spacing: 0.06em; color: var(--link);
 }
-:root[data-theme='dark'] #side h3, :root[data-theme='dark'] .advanced[open] > summary { color: var(--gold-text); }
+:root[data-theme='dark'] #side h3 { color: var(--gold-text); }
+/* A section whose heading folds it open and closed, with the same marker as other folds. */
+.fold > summary { cursor: pointer; color: var(--link); }
+/* The arrow takes the heading's colour: blue in light mode, gold in dark. */
+:root[data-theme='dark'] .fold > summary { color: var(--gold-text); }
+#side .fold > summary h3 { display: inline-block; margin: 4px 0; }
+#side .fold[open] > summary h3 { margin-bottom: 8px; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 0; }
 #base-top { width: 100%; }
 main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
@@ -268,6 +274,11 @@ table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nu
 #add-feature[aria-disabled='true']:hover { background: var(--paper); }
 .feat .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
 .feat input[type='text'] { flex: 1; min-width: 0; }
+#label-text { flex: 1; min-width: 0; max-width: 12em; }
+#label-mode { width: auto; }
+#label-opts[hidden] { display: none; }
+#label-note:empty { display: none; }
+#label-note { margin-top: 4px; }
 .feat .axes { font-size: 1rem; color: var(--muted); margin-top: 4px; }
 .feat .box { display: grid; grid-template-columns: auto 1fr 1fr; gap: 3px 6px; margin-top: 6px; font-size: 1rem; align-items: center; }
 .feat .box input { width: 100%; }
@@ -282,10 +293,6 @@ table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nu
 .badge { display: inline-block; font-size: 1rem; padding: 0 5px; border-radius: 8px; background: var(--tint-strong); color: var(--ink); margin-right: 4px; }
 #legend .grad { display: inline-block; width: 120px; height: 10px; vertical-align: -1px; margin: 0 6px; border-radius: 2px; }
 
-.advanced { padding: 8px 0 4px; }
-.advanced > summary { cursor: pointer; font-size: 1rem; font-weight: var(--fw-bold); text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); padding: 4px 0; }
-.advanced[open] > summary { color: var(--link); }
-.advanced > section:last-child { border-bottom: none; }
 #tb-features-wrap[hidden] { display: none; }
 #geo-status { margin-top: 6px; }
 

@@ -42,7 +42,7 @@
 
     <div id="layout">
       <!-- Settings: always shown beside the 3D view, which it pushes over rather than covers, so the
-           click tools in “Advanced” still reach the model. On phones it follows the results. -->
+           paint tools still reach the model. On phones it follows the results. -->
       <div id="drawer">
       <aside id="side" aria-label="Settings">
         <section>
@@ -63,6 +63,16 @@
             <button id="base-reset" class="small-btn">Reset to detected</button>
           </details>
           <div id="base-contact" class="small"></div>
+          <div class="row">
+            <span class="lbl"><label for="label-text">Label</label><button type="button" class="info" aria-label="About Label" data-info="Text on the underside of the base. It reads from below, with the model’s front at the top. Needs Keep base."></button></span>
+            <input id="label-text" type="text" maxlength="40" placeholder="None" spellcheck="false" />
+          </div>
+          <div id="label-opts">
+            <div class="row"><label for="label-mode">Style</label><select id="label-mode"><option value="deboss" selected>Debossed</option><option value="emboss">Embossed</option></select></div>
+            <div class="row"><span class="lbl"><label for="label-size">Letter height (mm)</label></span><input id="label-size" type="number" value="4" min="1" max="30" step="0.5" /></div>
+            <div class="row"><span class="lbl"><label for="label-depth">Depth (mm)</label><button type="button" class="info" aria-label="About Depth" data-info="How far the letters cut in or stand out."></button></span><input id="label-depth" type="number" value="0.6" min="0.1" max="3" step="0.1" /></div>
+          </div>
+          <div id="label-note" class="muted small"></div>
         </section>
 
         <section>
@@ -78,11 +88,11 @@
         <section>
           <h3>Ranking</h3>
           <div class="row">
+          <span class="lbl"><label for="rank-mode">Weights:</label><button type="button" class="info" aria-label="About Ranking" data-info="Automatic picks the weights for you. Manual lets you set them yourself, including for features you mark."></button></span>
           <select id="rank-mode">
             <option value="auto" selected>Automatic</option>
-            <option value="weighted">Manual weights</option>
+            <option value="weighted">Manual</option>
           </select>
-          <button type="button" class="info" aria-label="About Ranking" data-info="Automatic decides which surfaces matter for you. Manual weights lets you set what matters yourself, including features you mark."></button>
           </div>
           <div id="weights"></div>
           <div id="geo-status" class="muted small"></div>
@@ -95,12 +105,11 @@
           <div id="lbl-warn" class="warn small"></div>
         </section>
 
-        <details id="advanced" class="advanced">
-          <summary>Advanced: manual features</summary>
         <section>
-          <h3>Detected thin parts</h3>
-          <p class="muted small">Click “Use as” on a part to make it a feature and track its metrics in the table.</p>
-          <div id="thin-list"></div>
+          <details id="thin-fold" class="fold">
+            <summary><h3>Detected thin parts</h3></summary>
+            <div id="thin-list"></div>
+          </details>
         </section>
 
         <section>
@@ -127,7 +136,6 @@
           </div>
           </div>
         </section>
-        </details>
       </aside>
       </div>
 
@@ -138,7 +146,7 @@
             <label id="tb-features-wrap" hidden><input id="tb-features" type="checkbox" checked /> Show features</label>
             <select id="tb-overlay">
               <option value="overhang">Color: overhangs</option>
-              <option value="segments" hidden>Color: segments</option>
+              <option value="segments">Color: segments</option>
               <option value="importance" selected>Color: importance</option>
             </select>
             <button id="tb-reset" class="small-btn">Reset camera</button>

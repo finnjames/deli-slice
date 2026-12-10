@@ -2,7 +2,7 @@
 
 A local, browser-based print-orientation analyzer for FDM-printed miniatures. Load an STL or 3MF, and it sweeps up-vectors, scores each orientation by how much surface area needs supports or will print rough, and exports the mesh already rotated for your slicer.
 
-Everything runs in the browser tab: no uploads, no backend, no analytics. The display font (Greek-Freak by PINISIART, `src/ui/fonts/Greek-Freak.woff2`) is bundled with the app, so the page makes no font requests.
+Everything runs in the browser tab: no uploads, no backend, no analytics. The display font (Greek-Freak by PINISIART, `src/ui/fonts/Greek-Freak.woff2`) is bundled with the app, so the page makes no font requests. So is the label font, osifont by hikikomori82 (`src/ui/fonts/osifont-lgpl3fe.ttf`, LGPL-3.0 with font exception), which loads only when you type a label.
 
 ## Run it
 
@@ -22,14 +22,15 @@ To run the Thorn validation test, copy the model to `test-data/Thorn.stl`. That 
    - **Base:**
      - **Cut off base** (default): base faces are excluded from every metric. The lowest point and build height come from the figure alone. **Keep base**: base faces count, and this section reports what touches the bed.
      - The detected base top. **Adjust base top** opens on its own when no flat base is found.
+     - **Label:** text on the underside of the base, in [osifont](https://github.com/hikikomori82/osifont). It reads from below with the model's front (from **Model directions**) at the top, centred on the base. **Debossed** (default) or **Embossed**, with **Letter height** (capital height, 4 mm by default) and **Depth** (0.6 mm, 10 layers at 0.06 mm). It needs **Keep base**, and it shows in the 3D view: red for letters cut in, gold for letters standing out. A note warns when the text runs past the base, when the underside isn't flat under it, and that embossed text lifts the base off the bed when printed flat. The label doesn't change the sweep or the ranking.
    - **Supports:** **Support needed under (deg)**, 15° by default. Set it to your slicer's overhang threshold. Angles are measured from horizontal.
    - **Thin parts under (mm):** what Automatic treats as thin. 1.6 mm suits 28–32 mm miniatures.
-   - **Ranking:** **Automatic** is the default and needs no setup. While part analysis runs, Automatic shows a loading state instead of ranking by anything else. **Manual weights** is always offered; it ranks by plain metrics and any features you mark. Automatic's weights and **Minimum footprint** are here too.
-   - **Model directions:** which axes are the model's front and right. They only change the wording of "Top tips … toward its right" under **See metrics**.
-   - **Advanced: manual features** (collapsed) holds everything that needs hands-on selection:
-     - **Detected thin parts:** regions thinner than "Thin parts under", elongated ones first. Elongated parts can also offer a **tip** sub-candidate: the free end up to where the part widens, such as a blade without its hilt and hand. **Preview** highlights a candidate; **Use as 1**–**3** replaces that feature with it, and **New** adds a feature from it.
-     - **Features:** one to start, named “Feature 1”; **+ Add feature** adds more, up to three, and the last one can be removed. Each has principal axes and extents. **Paint** on a feature shows the paint tools at the top of that feature: Brush (the default), Grow from click, and Pick segment. Box selection (face centroids) is in each feature too. Alt/Option removes faces.
-     - While this section is open, the toolbar offers **Color: segments** for Pick segment. Closing it turns the click tools off.
+   - **Ranking:** **Weights** is **Automatic** by default. It has no controls, only a one-line summary. **Manual** starts from Automatic's exact weights and shows a slider for each of its five measures, **Minimum footprint**, **Build height**, and two sliders per feature you mark. Both modes wait for part analysis, showing a loading state instead of ranking by anything else.
+   - **Model directions:** which axes are the model's front and right. They change the wording of "Top tips … toward its right" under **See metrics**, and which way a base label faces.
+   - **Detected thin parts** (closed by default) and **Features** hold everything that needs hands-on selection:
+     - **Detected thin parts:** regions thinner than "Thin parts under", elongated ones first. Elongated parts can also offer a **tip** sub-candidate: the free end up to where the part widens, such as a blade without its hilt and hand. **Preview** highlights a candidate; **Add as feature** then offers **1**–**3**, which replaces that feature with the part, and **New**, which adds a feature from it.
+     - **Features:** none to start; **+ Add feature** adds one, named “Feature 1” and so on, up to three, and the last one can be removed. Each has principal axes and extents. **Paint** on a feature shows the paint tools at the top of that feature: Brush (the default), Grow from click, and Pick segment. Box selection (face centroids) is in each feature too. Alt/Option removes faces.
+     - The toolbar's **Color: segments** shows the segments that Pick segment selects.
 
    The toolbar over the 3D view colours the model by importance (the default) or overhangs. The vertical switch in the header flips between light (sun, up) and dark (moon, down); the choice is saved and ignores later OS changes, and flipping back to the OS's current theme follows the OS again.
 3. **Results.** Click a header to sort and a row to view it. A ★ marks the best trade-offs (see Pareto front below), and by default the table shows only ★ rows; click **★ only** to show every row. It shows the top three; **See more** shows the rest. In Automatic, the table shows the columns that decide the ranking; **All columns** adds rough overhang, build height, footprint, and rough overhang on important faces. A dot after the tilt marks a 1° refinement row. Drag the divider under the 3D view to resize it (arrow keys also work; double-click resets it); the view resizes when you let go.
@@ -73,8 +74,8 @@ u = (sin t·cos a, sin t·sin a, cos t), with tilt t from 0 to 60° and azimuth 
 - The base top is the highest centroid in that region, and every face with a centroid at or below it counts as base.
 
 **Ranking.**
-- The default is **Automatic**, which ranks by where the problems land, using the part-finding analysis (below), and penalises a small footprint. See [Automatic ranking](#automatic-ranking).
-- **Manual weights** instead scales each metric to 0–1 across all rows and sums the weighted values; lower is better. The weighted metrics are support, rough, height, steepness of each feature's long axis (90° − elevation), and each feature's support area.
+- The default is **Automatic**, which ranks by where the problems land, using the part-finding analysis (below). See [Automatic ranking](#automatic-ranking).
+- **Manual** uses the same score with your weights. It adds build height and, per feature, steepness of its long axis (90° − elevation) and its support area, each scaled 0–1 across all rows. At the default weights it ranks exactly like Automatic.
 - Changing weights re-ranks immediately and re-sweeps, refining around the new top 5. A hollow dot on each slider marks its default; dragging near it snaps to it (arrow keys never snap).
 - The Pareto front is computed over support area, rough area, and each feature's long-axis elevation (higher is better).
 
@@ -139,20 +140,21 @@ Automatic mode decides automatically which surfaces matter, from geometry alone.
 
 **Score** (lower is better):
 
-  1.0 × important-surface support + 0.5 × important-surface rough + 0.5 × important-surface stair-stepping + 1.0 × thin flat + 1.0 × footprint shortfall
+  1.0 × important-surface support + 0.5 × important-surface rough + 0.5 × important-surface stair-stepping + 1.0 × thin flat + 0 × footprint shortfall
 
 - Important-surface support, rough, and stair-stepping are importance-weighted areas, each scaled 0–1 across all rows.
 - Thin flat and the footprint shortfall are already on a 0–1 scale, so they aren't rescaled.
-- The five weights have sliders, and the minimum footprint is editable. Selecting Automatic re-runs the sweep so that the 1° refinement centres on the automatic top 5.
-- In Automatic mode, the Pareto front uses the four importance-weighted metrics (support, rough, stair-stepping, thin flat) plus footprint shortfall, so footprint above **Minimum footprint** doesn't count as better. It also treats near-ties as ties: in score order, a row keeps its ★ only if no row already starred is within 5% of each metric's spread of it, or better, on every metric. The top-ranked row is always starred. On Thorn this gives 15 starred rows of 773; the exact front was 555 (592 with raw footprint).
+- Automatic always uses these defaults. To change them, pick **Manual**. Switching mode re-runs the sweep so that the 1° refinement centres on the new top 5.
+- **Footprint is off by default.** The app assumes the slicer adds supports that hold a tilted print down, such as PrusaSlicer 2.9's **Automatic painting** (see Slicer rotation angles). If your slicer can't, as with OrcaSlicer, raise **Small footprint** in Manual weights, or paint enforcers near the base by hand.
+- The Pareto front uses every measure with a nonzero weight. Footprint enters as the shortfall, so footprint above **Minimum footprint** doesn't count as better. It also treats near-ties as ties: in score order, a row keeps its ★ only if no row already starred is within 5% of each metric's spread of it, or better, on every metric. The top-ranked row is always starred. On Thorn this gave 15 starred rows of 773 before stair-stepping (21 of 753 now); the exact front was 555 (592 with raw footprint).
 
 **On Thorn.stl** (numbers measured with the earlier 20° support default), at a 0.5 mm trim the footprint is 145 mm² upright, 41 mm² at 5° tilt, 20 mm² at 14°, and 6–8 mm² from 35° to 60°. The base is a thin disc, so the footprint mostly tracks tilt.
-- With the default footprint penalty (10 mm²), Automatic ranks first about tilt 28°, azimuth 267° (28° toward its right): support 32.8 mm², footprint 10.0 mm², sword elevation 33°. The winner sits at the minimum footprint, so the minimum effectively sets the tilt: with a 20 mm² minimum it is 14°, 268° (support 45.6 mm², sword 31°).
-- With the footprint weight at 0, Automatic ranks first tilt 35°, azimuth 271° (35° toward its right): support 29.5 mm², rough 305 mm², footprint 8.0 mm², and tracked-part elevations 36°, 51°, 48°, 33°, and 22°, with the sword first. That is within a few degrees of the orientation picked by hand in the earlier analysis (35°, 255°).
-- Adding stair-stepping at its default weight (0.5), with the 15° support default, moves the top pick from 27°, 265° to 28°, 269° and the sword from 32° to 34°.
+- With the footprint penalty on (weight 1, 10 mm²), Automatic ranks first about tilt 28°, azimuth 267° (28° toward its right): support 32.8 mm², footprint 10.0 mm², sword elevation 33°. The winner sits at the minimum footprint, so the minimum effectively sets the tilt: with a 20 mm² minimum it is 14°, 268° (support 45.6 mm², sword 31°).
+- With the footprint weight at 0 (now the default) and before stair-stepping, Automatic ranked first tilt 35°, azimuth 271° (35° toward its right): support 29.5 mm², rough 305 mm², footprint 8.0 mm², and tracked-part elevations 36°, 51°, 48°, 33°, and 22°, with the sword first. That is within a few degrees of the orientation picked by hand in the earlier analysis (35°, 255°).
+- Now, with stair-stepping (0.5), no footprint penalty, and the 15° support default, Automatic ranks first tilt 32°, azimuth 273° (32° toward its right): support 16.5 mm², footprint 8.7 mm², tracked-part elevations 36°, 51°, 51°, 36°, and 25°.
 - The orientation with the least plain support (about 44°, 128°) lays the sword at 14–16° and ranks far lower. Upright ranks near the bottom.
 
-**Limits.** Importance is a proxy. Curvature can't tell a face from a belt buckle, and a thick but prominent part (a face) counts only through its detail. If something specific matters, define it as a feature and use **Manual weights** instead.
+**Limits.** Importance is a proxy. Curvature can't tell a face from a belt buckle, and a thick but prominent part (a face) counts only through its detail. If something specific matters, define it as a feature and use **Manual** instead.
 
 ## Slicer rotation angles
 
@@ -176,6 +178,8 @@ This is based on the source code, not on guesses:
 ## Export
 
 **Export STL / 3MF** writes the whole mesh rotated so that u points up. It is centred on the XY origin, with its lowest point on z = 0.
+
+With a base label, 3MF export adds it to the same object as a second volume, with PrusaSlicer's own volume metadata (`Metadata/Slic3r_PE_model.config`): a **negative volume** for a debossed label, which PrusaSlicer subtracts when slicing, or a **part** for an embossed one. Both overlap the base by 0.1 mm so the slicer never meets two coplanar faces. STL can't carry a negative volume, so **Export STL** is disabled for a debossed label; an embossed label is written into the STL alongside the model. An embossed label counts for the lowest point; a debossed one doesn't, matching PrusaSlicer, which places objects by their parts only. The format is checked against PrusaSlicer 2.9.2's 3MF reader source, not yet by opening an export in PrusaSlicer or OrcaSlicer.
 
 In "Cut off base" mode, the base is still included in the export, tilted. Cut it off in the slicer with the cut tool, or the slicer's own placement will sit the model on the base's edge. Cutting and capping the base inside this app is not implemented.
 

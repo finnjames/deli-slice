@@ -131,9 +131,9 @@ describe.skipIf(!have)('Thorn.stl auto ranking', () => {
     expect(best.auto!.partElev[0]).toBeGreaterThan(25); // the sword (largest tracked part) stays steep
     expect(best.footprint).toBeLessThan(10); // a tilted thin base stands on a sliver
 
-    // With the default footprint penalty (10 mm² at a 0.5 mm trim), the winner tilts less, still
+    // With the footprint penalty on (10 mm² at a 0.5 mm trim), the winner tilts less, still
     // toward the same side, and keeps the sword steep.
-    const wf = { ...DEFAULT_WEIGHTS, mode: 'auto' as const };
+    const wf = { ...DEFAULT_WEIGHTS, mode: 'auto' as const, autoFootprint: 1 };
     const bestF = rank(sweep(p, { ...DEFAULT_SWEEP, weights: wf }), wf)[0];
     // The penalty is linear, so the winner can sit a hair under the minimum.
     expect(bestF.footprint).toBeGreaterThan(0.95 * DEFAULT_WEIGHTS.footprintMin);

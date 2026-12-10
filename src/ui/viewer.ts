@@ -32,6 +32,9 @@ export class Viewer {
   private group = new THREE.Group();
   private figMesh: THREE.Mesh | null = null;
   private baseMesh: THREE.Mesh | null = null;
+  private labelMesh: THREE.Mesh | null = null;
+  /** An embossed label is part of what the print stands on. */
+  private labelRests = false;
   private bed = new THREE.Group();
   /** For each face: 0 = figure mesh, 1 = base mesh; and its index within that mesh. */
   private faceMesh = new Uint8Array(0);
@@ -188,7 +191,34 @@ export class Viewer {
     this.bed.add(plane);
   }
 
+  /** Show a base label (triangle soup in model coordinates), or none. */
+  setLabel(positions: Float32Array | null, mode: 'emboss' | 'deboss'): void {
+    if (this.labelMesh) {
+      this.group.remove(this.labelMesh);
+      this.labelMesh.geometry.dispose();
+      (this.labelMesh.material as THREE.Material).dispose();
+      this.labelMesh = null;
+    }
+    this.labelRests = !!positions && mode === 'emboss';
+    if (positions) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      g.computeVertexNormals();
+      const deboss = mode === 'deboss';
+      this.labelMesh = new THREE.Mesh(g, new THREE.MeshLambertMaterial({
+        color: deboss ? 0xd04a3a : 0xe0a030,
+        transparent: deboss,
+        opacity: deboss ? 0.7 : 1,
+        side: THREE.DoubleSide,
+      }));
+      this.labelMesh.visible = !this.baseCut;
+      this.group.add(this.labelMesh);
+    }
+    this.setOrientation(this.u);
+  }
+
   setBaseCut(cut: boolean): void {
+    if (this.labelMesh) this.labelMesh.visible = !cut;
     this.baseCut = cut;
     this.applyBaseStyle();
     this.setOrientation(this.u);
@@ -236,6 +266,13 @@ export class Viewer {
       if (v.x > maxx) maxx = v.x;
       if (v.y < miny) miny = v.y;
       if (v.y > maxy) maxy = v.y;
+    }
+    if (this.labelRests && this.labelMesh && !this.baseCut) {
+      const lp = this.labelMesh.geometry.getAttribute('position').array as Float32Array;
+      for (let i = 0; i < lp.length; i += 3) {
+        const h = lp[i] * uu[0] + lp[i + 1] * uu[1] + lp[i + 2] * uu[2];
+        if (h < lo) lo = h;
+      }
     }
     if (lo === Infinity) lo = 0;
     this.group.position.set(-(minx + maxx) / 2, -(miny + maxy) / 2, -lo);

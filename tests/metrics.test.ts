@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { box, soup } from './helpers';
 import { computeFaceData, indexMesh, signedVolume, bbox } from '../src/core/mesh';
-import { prepare, evaluate, DEFAULT_SETTINGS, classifyFaces, paretoFront, rank, DEFAULT_WEIGHTS, sweep, type Settings, type OrientationResult } from '../src/core/analysis';
+import { prepare, evaluate, DEFAULT_SETTINGS, classifyFaces, paretoFront, rank, scores, DEFAULT_WEIGHTS, sweep, type Settings, type OrientationResult } from '../src/core/analysis';
 import { detectBase, bedContact } from '../src/core/base';
 import { featureAxes, selectBox } from '../src/core/features';
 import { upVector } from '../src/core/orient';
@@ -152,7 +152,7 @@ describe('ranking and sweep', () => {
     const mk = (sup: number, fp: number) => ({ tilt: 0, az: 0, u: [0, 0, 1] as [number, number, number], support: 0, rough: 0, height: 1, footprint: fp, features: [], refined: false, auto: { support: sup, rough: 1, stair: 0, thinFlat: 0.5, partElev: [] } });
     // Footprints 12 and 30 are both over the minimum of 10, so neither beats the other.
     // Footprint 5 is short of it: dominated at equal support, a real trade-off at lower support.
-    const front = paretoFront([mk(2, 12), mk(2, 30), mk(2, 5), mk(1, 5), mk(3, 30)], { ...DEFAULT_WEIGHTS, mode: 'auto', footprintMin: 10 }, 0);
+    const front = paretoFront([mk(2, 12), mk(2, 30), mk(2, 5), mk(1, 5), mk(3, 30)], { ...DEFAULT_WEIGHTS, mode: 'auto', autoFootprint: 1, footprintMin: 10 }, 0);
     expect(front).toEqual([true, true, false, true, false]);
   });
 
@@ -199,5 +199,20 @@ describe('stair-stepping', () => {
 
   it('ignores the base even when it is kept', () => {
     expect(run('keep', 10)).toBeCloseTo(100, 3);
+  });
+});
+
+describe('manual weights', () => {
+  const mk = (sup: number, h: number) => ({ tilt: 0, az: 0, u: [0, 0, 1] as [number, number, number], support: 0, rough: 0, height: h, footprint: 20, features: [], refined: false, auto: { support: sup, rough: 1, stair: 1, thinFlat: 0.5, partElev: [] } });
+  const rows = [mk(1, 30), mk(2, 10)];
+
+  it('score like Automatic at the defaults', () => {
+    expect(scores(rows, { ...DEFAULT_WEIGHTS, mode: 'weighted' })).toEqual(scores(rows, DEFAULT_WEIGHTS));
+  });
+
+  it('can add build height', () => {
+    const w = { ...DEFAULT_WEIGHTS, mode: 'weighted' as const, height: 2 };
+    expect(rank(rows, w)[0]).toBe(rows[1]);
+    expect(rank(rows, DEFAULT_WEIGHTS)[0]).toBe(rows[0]);
   });
 });

@@ -37,6 +37,16 @@ export function applyMat(R: number[], x: number, y: number, z: number): Vec3 {
  * centred on the XY origin (bounding-box centre).
  */
 export function orientPositions(positions: Float32Array, u: Vec3): Float32Array {
+  return orientWith(positions, null, u)[0];
+}
+
+/**
+ * Rotate `positions` so u points up, centred on the XY origin with its lowest point on z = 0, and
+ * move `extra` (such as a base label) the same way. With `extraRests`, extra's lowest point counts
+ * too (an embossed label the print stands on); otherwise it doesn't affect the placement (a
+ * debossed label the slicer subtracts).
+ */
+export function orientWith(positions: Float32Array, extra: Float32Array | null, u: Vec3, extraRests = false): [Float32Array, Float32Array | null] {
   const R = rotationToUp(u);
   const out = new Float32Array(positions.length);
   let minx = Infinity, miny = Infinity, minz = Infinity, maxx = -Infinity, maxy = -Infinity;
@@ -51,13 +61,27 @@ export function orientPositions(positions: Float32Array, u: Vec3): Float32Array 
     if (p[1] > maxy) maxy = p[1];
     if (p[2] < minz) minz = p[2];
   }
+  if (extra && extraRests) {
+    for (let i = 0; i < extra.length; i += 3) {
+      const z = applyMat(R, extra[i], extra[i + 1], extra[i + 2])[2];
+      if (z < minz) minz = z;
+    }
+  }
   const ox = (minx + maxx) / 2, oy = (miny + maxy) / 2;
   for (let i = 0; i < out.length; i += 3) {
     out[i] -= ox;
     out[i + 1] -= oy;
     out[i + 2] -= minz;
   }
-  return out;
+  if (!extra) return [out, null];
+  const ex = new Float32Array(extra.length);
+  for (let i = 0; i < extra.length; i += 3) {
+    const p = applyMat(R, extra[i], extra[i + 1], extra[i + 2]);
+    ex[i] = p[0] - ox;
+    ex[i + 1] = p[1] - oy;
+    ex[i + 2] = p[2] - minz;
+  }
+  return [out, ex];
 }
 
 /**

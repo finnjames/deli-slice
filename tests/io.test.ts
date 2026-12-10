@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { zipSync, strToU8 } from 'fflate';
+import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
 import { box, soup } from './helpers';
 import { parseSTL, writeBinarySTL, isBinarySTL } from '../src/core/stl';
 import { parse3MF, write3MF, parseTransform, compose, applyAffine } from '../src/core/threemf';
@@ -44,7 +44,22 @@ describe('3MF', () => {
   it('round trips an indexed mesh', () => {
     const cube = soup(box([0, 0, 0], [1, 2, 3]));
     const im = indexMesh(cube);
-    expect(Array.from(parse3MF(write3MF(im.vertices, im.indices)))).toEqual(Array.from(cube));
+    expect(Array.from(parse3MF(write3MF(im)))).toEqual(Array.from(cube));
+  });
+
+  it('marks a second volume for PrusaSlicer by triangle range and type', () => {
+    const cube = indexMesh(soup(box([0, 0, 0], [1, 2, 3])));
+    const tag = indexMesh(soup(box([0, 0, -0.1], [0.5, 0.5, 0.5])));
+    const bytes = write3MF(cube, 'mini', { ...tag, name: 'Label', type: 'NegativeVolume' });
+    const files = unzipSync(bytes);
+    const config = strFromU8(files['Metadata/Slic3r_PE_model.config']);
+    expect(config).toContain('<volume firstid="0" lastid="11">');
+    expect(config).toContain('<volume firstid="12" lastid="23">');
+    expect(config).toContain('key="volume_type" value="ModelPart"');
+    expect(config).toContain('key="volume_type" value="NegativeVolume"');
+    // Every triangle is still in the model, with the label's vertices after the cube's.
+    expect(parse3MF(bytes).length).toBe(24 * 9);
+    expect(Object.keys(unzipSync(write3MF(cube)))).not.toContain('Metadata/Slic3r_PE_model.config');
   });
 
   it('applies build-item transforms with the row-vector convention p·M + T', () => {

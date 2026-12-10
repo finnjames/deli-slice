@@ -9,8 +9,10 @@ import {
 } from './core/analysis';
 import { featureAxes, selectBox, CentroidGrid, MAX_FEATURES } from './core/features';
 import { infoBtn, setupInfo } from './ui/info';
-import { describeLean, orientPositions, slicerWorldAngles, validLabels, type AxisName, type LeanLabels } from './core/orient';
+import { describeLean, orientWith, slicerWorldAngles, validLabels, type AxisName, type LeanLabels } from './core/orient';
 import { Viewer, FEATURE_COLORS, CLASS_COLORS } from './ui/viewer';
+import { labelFont, labelOutline, extrudeLabel } from './ui/label';
+import { labelFrame, baseCenter, undersideSpan, labelThickness, placeLabel, type LabelMode } from './core/label';
 import { effectiveTheme, onThemeChange, toggleTheme } from './ui/theme';
 import type { WorkerRequest, WorkerResponse } from './worker/sweep.worker';
 import type { GeoRequest, GeoResponse } from './worker/geometry.worker';
@@ -42,7 +44,7 @@ const state = {
   featureBits: new Uint8Array(0),
   features: Array.from({ length: MAX_FEATURES }, (_, i): FeatureSlot => ({ name: `Feature ${i + 1}`, axes: null, faces: 0 })),
   /** How many feature slots are shown; “Add feature” raises it, up to MAX_FEATURES. */
-  featureCount: 1,
+  featureCount: 0,
   /** The feature being painted (null = not painting; clicks and drags orbit). */
   activeFeature: 0,
   painting: false,
@@ -130,17 +132,17 @@ function scheduleSweep(delay = 350): void {
 }
 
 /**
- * Auto ranks by importance, which part analysis produces. Until rows carry Auto metrics, Auto
- * shows a loading state rather than ranking by something else.
+ * Both ranking modes use importance, which part analysis produces. Until rows carry those
+ * metrics, the app shows a loading state rather than ranking by something else.
  */
 function autoPending(): boolean {
-  return state.weights.mode === 'auto' && !(state.rows.length > 0 && state.rows.every((r) => r.auto));
+  return !(state.rows.length > 0 && state.rows.every((r) => r.auto));
 }
 
 function runSweep(): void {
   const m = state.model;
   if (!m) return;
-  if (state.weights.mode === 'auto' && !state.geo.importance) {
+  if (!state.geo.importance) {
     // Part analysis re-runs the sweep when it finishes.
     renderPending();
     return;
@@ -310,11 +312,66 @@ document.querySelectorAll<HTMLInputElement>('input[name="base-mode"]').forEach((
   el.addEventListener('change', () => {
     state.settings.baseMode = el.value as Settings['baseMode'];
     viewer.setBaseCut(state.settings.baseMode === 'cut');
+    void updateLabel();
     refreshSelectedView();
     rerunThin();
     scheduleSweep(0);
   }),
 );
+
+// ---------------- base label ----------------
+
+const labelSettings = { text: '', mode: 'deboss' as LabelMode, cap: 4, depth: 0.6 };
+/** The placed label in model coordinates, when there is one to print. */
+let labelGeom: { pos: Float32Array; mode: LabelMode } | null = null;
+let labelToken = 0;
+
+async function updateLabel(): Promise<void> {
+  const token = ++labelToken;
+  const m = state.model;
+  const s = labelSettings;
+  const keep = state.settings.baseMode === 'keep';
+  const text = s.text.trim();
+  $('label-opts').hidden = !text;
+  const note = $('label-note');
+  const done = (geom: typeof labelGeom, msg: string) => {
+    if (token !== labelToken) return;
+    labelGeom = geom;
+    viewer.setLabel(geom?.pos ?? null, s.mode);
+    note.textContent = msg;
+    if (state.selected) renderSelected();
+  };
+  if (!text) return done(null, '');
+  if (!keep) return done(null, 'Labels need Keep base.');
+  if (!m) return done(null, '');
+  let font;
+  try { font = await labelFont(); } catch (e) { return done(null, (e as Error).message); }
+  if (token !== labelToken) return;
+  const outline = labelOutline(font, text, s.cap);
+  if (!outline) return done(null, 'osifont has none of these characters.');
+  const center = baseCenter(m.fd, state.settings.baseTop);
+  const frame = labelFrame(state.labels.front);
+  const span = undersideSpan(m.positions, m.fd, center, frame, outline.width / 2, outline.height / 2);
+  if (!span) return done(null, 'No base underside under the text.');
+  const local = extrudeLabel(outline, labelThickness(s.depth, span));
+  const notes: string[] = [];
+  if (span.missing) notes.push('The text runs past the base. Shorten it or make it smaller.');
+  if (span.hi - span.lo > 0.05) notes.push('The underside isn’t flat here, so some letters go deeper.');
+  if (s.mode === 'emboss') notes.push('Embossed text lifts the base off the bed when printed flat.');
+  done({ pos: placeLabel(local, center, frame, span, s.mode), mode: s.mode }, notes.join(' '));
+}
+
+$<HTMLInputElement>('label-text').addEventListener('input', (e) => { labelSettings.text = (e.target as HTMLInputElement).value; void updateLabel(); });
+$<HTMLSelectElement>('label-mode').addEventListener('change', (e) => { labelSettings.mode = (e.target as HTMLSelectElement).value as LabelMode; void updateLabel(); });
+for (const [id, key] of [['label-size', 'cap'], ['label-depth', 'depth']] as const) {
+  $<HTMLInputElement>(id).addEventListener('change', (e) => {
+    const v = +(e.target as HTMLInputElement).value;
+    if (!(v > 0)) return;
+    labelSettings[key] = v;
+    void updateLabel();
+  });
+}
+$('label-opts').hidden = true;
 
 // ---------------- thresholds ----------------
 
@@ -350,7 +407,7 @@ function renderFeatures(): void {
   host.innerHTML = '';
   state.features.slice(0, state.featureCount).forEach((f, k) => {
     const painting = state.painting && state.activeFeature === k;
-    const last = k === state.featureCount - 1 && k > 0;
+    const last = k === state.featureCount - 1;
     const el = document.createElement('div');
     el.className = `feat${painting ? ' painting' : ''}`;
     const c = FEATURE_COLORS[k].map((x) => Math.round(x * 255)).join(',');
@@ -368,7 +425,7 @@ function renderFeatures(): void {
       <div class="tools-slot"></div>
       <div class="axes">${f.axes
         ? `Long ${vecStr(f.axes.long)} · ${f.axes.extents[0].toFixed(1)} mm<br>Width ${vecStr(f.axes.width)} · ${f.axes.extents[1].toFixed(1)} mm<br>Thickness ${vecStr(f.axes.thick)} · ${f.axes.extents[2].toFixed(1)} mm`
-        : 'Empty. Add faces with a detected part’s “Use as”, a click tool, or “Box selection”.'}</div>
+        : 'Empty. Add faces with a detected part’s “Add as feature”, a click tool, or “Box selection”.'}</div>
       <details><summary class="small">Box selection ${infoBtn('Box selection', 'Selects faces inside the box, in the file’s coordinates. Replace swaps this feature’s faces for them. Add and Remove change the feature.')}</summary>
         <div class="box">
           <span></span><span class="muted">min</span><span class="muted">max</span>
@@ -605,7 +662,7 @@ function renderThinList(): void {
       <div>${p.elongated ? '<span class="badge">elongated</span>' : ''}<b>${label}</b> · ${p.extents[0].toFixed(1)} × ${p.extents[1].toFixed(1)} mm · ${p.thickness.toFixed(2)} mm thick · ${p.area.toFixed(0)} mm²</div>
       <div class="acts">
         <button class="small-btn prev ${state.preview?.key === key ? 'on' : ''}">Preview</button>
-        <span class="muted">Use as</span>
+        <span class="muted">Add as feature</span>
         ${state.features.slice(0, state.featureCount).map((f, k) => `<button class="small-btn use" data-k="${k}" title="Replace ${f.name}">${k + 1}</button>`).join('')}
         ${state.featureCount < MAX_FEATURES ? '<button class="small-btn use" data-k="new" title="Make a new feature from this part">New</button>' : ''}
       </div>`;
@@ -643,24 +700,9 @@ function renderThinList(): void {
   }
 }
 
-// ---------------- advanced panel ----------------
-
-const advanced = $<HTMLDetailsElement>('advanced');
-try { advanced.open = localStorage.getItem('deli-slice.advanced') === '1'; } catch { /* storage unavailable */ }
-advanced.addEventListener('toggle', () => {
-  try { localStorage.setItem('deli-slice.advanced', advanced.open ? '1' : '0'); } catch { /* storage unavailable */ }
-  // “Color: segments” only helps with “Pick segment”, which lives in this panel.
-  document.querySelector<HTMLOptionElement>('#tb-overlay option[value="segments"]')!.hidden = !advanced.open;
-  if (!advanced.open) {
-    if (state.overlay === 'segments') {
-      state.overlay = 'importance';
-      $<HTMLSelectElement>('tb-overlay').value = 'importance';
-      refreshColors();
-    }
-    // Closing the panel stops painting and previews so nothing selects invisibly.
-    if (state.painting) setPainting(null);
-    if (state.preview) { state.preview = null; renderThinList(); refreshColors(); }
-  }
+// Closing “Detected thin parts” also ends any part preview, so nothing stays highlighted unseen.
+$<HTMLDetailsElement>('thin-fold').addEventListener('toggle', (e) => {
+  if (!(e.target as HTMLDetailsElement).open && state.preview) { state.preview = null; renderThinList(); refreshColors(); }
 });
 
 /** "Show features" only matters once a feature has faces. */
@@ -768,47 +810,20 @@ viewer.canvas.addEventListener('pointerup', (e) => {
 function renderWeights(): void {
   const host = $('weights');
   const w = state.weights;
-  host.innerHTML = '';
-  if (w.mode === 'auto') { renderAutoWeights(host); host.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach(syncRange); return; }
-  if (w.mode !== 'weighted') return;
-  const add = (label: string, text: string, get: () => number, set: (v: number) => void, def: number) => {
-    const row = document.createElement('div');
-    row.className = 'row small';
-    row.innerHTML = `<span class="lbl"><label>${label}</label>${infoBtn(label, text)}</span><input type="range" min="0" max="2" step="0.1" value="${get()}" data-default="${def}" /><span class="val">${get().toFixed(1)}</span>`;
-    const inp = row.querySelector('input') as HTMLInputElement;
-    inp.addEventListener('input', () => {
-      set(+inp.value);
-      (row.querySelector('.val') as HTMLElement).textContent = (+inp.value).toFixed(1);
-      reRank();
-    });
-    // On release, re-sweep so the 1° refinement follows the new top 5.
-    inp.addEventListener('change', () => scheduleSweep(0));
-    host.appendChild(row);
-  };
-  add('Support area', 'How much to avoid area that needs supports.', () => w.support, (v) => (w.support = v), DEFAULT_WEIGHTS.support);
-  add('Rough overhang area', 'How much to avoid shallow overhangs, which print rough.', () => w.rough, (v) => (w.rough = v), DEFAULT_WEIGHTS.rough);
-  add('Build height', 'How much to prefer shorter prints. Taller prints take longer and have more chances to fail.', () => w.height, (v) => (w.height = v), DEFAULT_WEIGHTS.height);
-  state.features.forEach((f, k) => {
-    if (!f.axes) return;
-    add(`${f.name}: steep long axis`, 'How much to stand this feature upright. Thin blades print best standing up.', () => w.featureElev[k], (v) => (w.featureElev[k] = v), 0);
-    add(`${f.name}: support area`, 'How much to keep supports off this feature.', () => w.featureSupport[k], (v) => (w.featureSupport[k] = v), 0);
-  });
-  const note = document.createElement('p');
-  note.className = 'muted small';
-  note.textContent = 'Each metric is scaled 0–1 across rows, weighted, and summed. Lower is better.';
-  host.appendChild(note);
-  host.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach(syncRange);
-}
-
-function renderAutoWeights(host: HTMLElement): void {
-  const w = state.weights;
   const imp = state.geo.importance;
+  host.innerHTML = '';
   const intro = document.createElement('p');
   intro.className = 'muted small';
-  intro.innerHTML = imp
-    ? 'Ranks by the five measures below. Thin and detailed faces count up to 4×.'
-    : 'Automatic ranking starts when part analysis finishes.';
   host.appendChild(intro);
+  if (!imp) {
+    intro.textContent = 'Ranking starts when part analysis finishes.';
+    if (w.mode === 'auto') return;
+  } else if (w.mode === 'auto') {
+    intro.textContent = 'Favors orientations that keep supports and rough surfaces off detail and stand thin parts up.';
+    return;
+  } else {
+    intro.textContent = 'Starts from Automatic’s weights. Thin and detailed faces count up to 4×. Lower scores are better.';
+  }
   const add = (label: string, text: string, get: () => number, set: (v: number) => void, def: number) => {
     const row = document.createElement('div');
     row.className = 'row small';
@@ -827,7 +842,7 @@ function renderAutoWeights(host: HTMLElement): void {
   add('Rough overhang on important faces', 'How much to avoid shallow overhangs on important surfaces. They print rough even without supports.', () => w.autoRough, (v) => (w.autoRough = v), DEFAULT_WEIGHTS.autoRough);
   add('Stair-stepping on important faces', 'How much to avoid nearly flat upward surfaces on important areas. Layers show there as visible steps. The base is ignored.', () => w.autoStair, (v) => (w.autoStair = v), DEFAULT_WEIGHTS.autoStair);
   add('Thin parts lying flat', 'How much to keep thin parts like swords and staffs upright. Thin parts lying flat print jagged and can sag.', () => w.autoThin, (v) => (w.autoThin = v), DEFAULT_WEIGHTS.autoThin);
-  add('Small footprint', 'How much to avoid little contact with the bed. Prints with too little contact can come loose.', () => w.autoFootprint, (v) => (w.autoFootprint = v), DEFAULT_WEIGHTS.autoFootprint);
+  add('Small footprint', 'How much to avoid little contact with the bed. Prints with too little contact can come loose. Raise it if your slicer can’t paint supports around the base for you.', () => w.autoFootprint, (v) => (w.autoFootprint = v), DEFAULT_WEIGHTS.autoFootprint);
   const minRow = document.createElement('div');
   minRow.className = 'row small';
   minRow.innerHTML = `<span class="lbl"><label for="fp-min">Minimum footprint (mm²)</label>${infoBtn('Minimum footprint', 'Contact with the bed below this area is penalized. Raise it if tilted prints come loose. It often decides how far the top pick tilts.')}</span><input id="fp-min" type="number" min="0" step="5" value="${w.footprintMin}" />`;
@@ -839,6 +854,12 @@ function renderAutoWeights(host: HTMLElement): void {
     scheduleSweep(0);
   });
   host.appendChild(minRow);
+  add('Build height', 'How much to prefer shorter prints. Taller prints take longer and have more chances to fail.', () => w.height, (v) => (w.height = v), DEFAULT_WEIGHTS.height);
+  state.features.forEach((f, k) => {
+    if (!f.axes) return;
+    add(`${f.name}: steep long axis`, 'How much to stand this feature upright. Thin blades print best standing up.', () => w.featureElev[k], (v) => (w.featureElev[k] = v), 0);
+    add(`${f.name}: support area`, 'How much to keep supports off this feature.', () => w.featureSupport[k], (v) => (w.featureSupport[k] = v), 0);
+  });
   if (imp && imp.parts.length) {
     const list = document.createElement('div');
     list.className = 'small muted';
@@ -854,6 +875,7 @@ function renderAutoWeights(host: HTMLElement): void {
     });
     host.appendChild(list);
   }
+  host.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach(syncRange);
 }
 
 $<HTMLSelectElement>('rank-mode').addEventListener('change', (e) => {
@@ -868,7 +890,8 @@ $<HTMLSelectElement>('rank-mode').addEventListener('change', (e) => {
 
 /** Weights are stored per feature slot; ranking functions index by result feature position. */
 function weightsForRows(): Weights {
-  const w = state.weights;
+  // Automatic always ranks with the defaults; Manual uses the user's.
+  const w = state.weights.mode === 'auto' ? { ...DEFAULT_WEIGHTS } : state.weights;
   return { ...w, featureElev: state.rowSlots.map((s) => w.featureElev[s] ?? 0), featureSupport: state.rowSlots.map((s) => w.featureSupport[s] ?? 0) };
 }
 
@@ -906,6 +929,7 @@ function labelsChanged(): void {
   const front = $<HTMLSelectElement>('lbl-front').value as AxisName;
   const right = $<HTMLSelectElement>('lbl-right').value as AxisName;
   state.labels = { front, right };
+  void updateLabel();
   let warn = '';
   if (!validLabels(front, right)) warn = '“Front” and “Right” must be on different axes.';
   else {
@@ -941,7 +965,7 @@ function columns(): Col[] {
     { key: 'support', label: 'Support mm²', value: (r) => r.support, render: (r) => fmt(r.support) },
     { key: 'rough', label: 'Rough mm²', value: (r) => r.rough, render: (r) => fmt(r.rough) },
     { key: 'height', label: 'Height mm', value: (r) => r.height, render: (r) => fmt(r.height) },
-    { key: 'footprint', label: 'Footprint mm²', title: 'Flat contact area with the bed.', value: (r) => -r.footprint, render: (r) => `<span class="${state.weights.mode === 'auto' && +r.footprint.toFixed(1) < state.weights.footprintMin ? 'low' : ''}">${fmt(r.footprint)}</span>` },
+    { key: 'footprint', label: 'Footprint mm²', title: 'Flat contact area with the bed.', value: (r) => -r.footprint, render: (r) => `<span class="${weightsForRows().autoFootprint > 0 && +r.footprint.toFixed(1) < weightsForRows().footprintMin ? 'low' : ''}">${fmt(r.footprint)}</span>` },
   ];
   state.rowSlots.forEach((slot, k) => {
     const n = state.features[slot].name;
@@ -1049,7 +1073,8 @@ new ResizeObserver(() => {
 }).observe(shieldEl);
 
 // The old collapsed/expanded preference no longer applies.
-try { localStorage.removeItem('deli-slice.drawer'); } catch { /* storage unavailable */ }
+// Retired preferences: the collapsible Settings drawer and the Advanced section.
+try { localStorage.removeItem('deli-slice.drawer'); localStorage.removeItem('deli-slice.advanced'); } catch { /* storage unavailable */ }
 
 function renderStarToggle(): void {
   const el = $('pareto-only');
@@ -1121,6 +1146,7 @@ function refreshModelView(resetCamera: boolean): void {
   if (!m) return;
   viewer.setModel({ positions: m.positions, fd: m.fd, vertices: m.im.vertices }, currentBaseMask(), resetCamera);
   viewer.setBaseCut(state.settings.baseMode === 'cut');
+  void updateLabel();
   refreshSelectedView();
 }
 
@@ -1233,8 +1259,8 @@ function renderPending(): void {
   }
   box.querySelector('b')!.textContent = waiting ? 'Analyzing parts' : 'Ranking orientations';
   box.querySelector('.muted')!.textContent = waiting
-    ? `Automatic ranking starts when part analysis finishes. ${$('geo-status').textContent}`
-    : 'Sweeping orientations for automatic ranking.';
+    ? `Ranking starts when part analysis finishes. ${$('geo-status').textContent}`
+    : 'Sweeping orientations.';
 }
 
 function renderSelected(): void {
@@ -1286,7 +1312,12 @@ function renderSelected(): void {
       ${metricsTable}
     </details>`;
   $('sel-metrics').addEventListener('toggle', (e) => { state.showMetrics = (e.target as HTMLDetailsElement).open; });
-  ($('exp-stl') as HTMLButtonElement).onclick = () => exportRow(r, 'stl');
+  const stlBtn = $('exp-stl') as HTMLButtonElement;
+  stlBtn.onclick = () => exportRow(r, 'stl');
+  if (labelGeom?.mode === 'deboss' && state.settings.baseMode === 'keep') {
+    stlBtn.disabled = true;
+    stlBtn.title = 'STL can’t carry a debossed label. Export 3MF, and PrusaSlicer cuts the letters in.';
+  }
   ($('exp-3mf') as HTMLButtonElement).onclick = () => exportRow(r, '3mf');
   // Base contact (keep mode) or figure contact (cut mode).
   const keep = state.settings.baseMode === 'keep';
@@ -1313,12 +1344,17 @@ function download(data: BlobPart, name: string, type: string): void {
 function exportRow(r: OrientationResult, kind: 'stl' | '3mf'): void {
   const m = state.model;
   if (!m) return;
-  const oriented = orientPositions(m.positions, r.u);
+  const label = state.settings.baseMode === 'keep' ? labelGeom : null;
+  const [oriented, lab] = orientWith(m.positions, label?.pos ?? null, r.u, label?.mode === 'emboss');
   const name = `${m.name}_t${r.tilt}_a${r.az}.${kind}`;
-  if (kind === 'stl') download(writeBinarySTL(oriented, `deli-slice tilt ${r.tilt} az ${r.az}`), name, 'model/stl');
-  else {
-    const im = indexMesh(oriented);
-    download(write3MF(im.vertices, im.indices, m.name) as BlobPart, name, 'model/3mf');
+  if (kind === 'stl') {
+    // An embossed label joins the model; a debossed one can't be carried (the button is disabled).
+    let soup = oriented;
+    if (lab && label!.mode === 'emboss') { soup = new Float32Array(oriented.length + lab.length); soup.set(oriented); soup.set(lab, oriented.length); }
+    download(writeBinarySTL(soup, `deli-slice tilt ${r.tilt} az ${r.az}`), name, 'model/stl');
+  } else {
+    const extra = lab ? { ...indexMesh(lab), name: 'Label', type: label!.mode === 'emboss' ? 'ModelPart' as const : 'NegativeVolume' as const } : null;
+    download(write3MF(indexMesh(oriented), m.name, extra) as BlobPart, name, 'model/3mf');
   }
 }
 

@@ -185,8 +185,33 @@ export function parse3MF(bytes: Uint8Array): Float32Array {
   return parse3MFFiles(unzipSync(bytes));
 }
 
-/** Write an indexed mesh as a minimal single-object 3MF (units: mm). */
-export function write3MF(vertices: Float32Array, indices: Uint32Array, name = 'deli-slice'): Uint8Array {
+/** A second volume in the same object, such as a base label. */
+export interface ExtraVolume {
+  vertices: Float32Array;
+  indices: Uint32Array;
+  name: string;
+  /** PrusaSlicer volume type: a solid part, or a negative volume it subtracts when slicing. */
+  type: 'ModelPart' | 'NegativeVolume';
+}
+
+/**
+ * Write an indexed mesh as a minimal single-object 3MF (units: mm). With `extra`, the object gets a
+ * second volume after the first, and Metadata/Slic3r_PE_model.config tells PrusaSlicer which
+ * triangles belong to which volume and its type (as PrusaSlicer 2.9's own 3MF export does).
+ * PrusaSlicer reads each volume's vertices as one contiguous range, so the extra volume's vertices
+ * follow the main mesh's.
+ */
+export function write3MF(main: { vertices: Float32Array; indices: Uint32Array }, name = 'deli-slice', extra: ExtraVolume | null = null): Uint8Array {
+  let vertices = main.vertices, indices = main.indices;
+  if (extra) {
+    const nv = main.vertices.length / 3;
+    vertices = new Float32Array(main.vertices.length + extra.vertices.length);
+    vertices.set(main.vertices);
+    vertices.set(extra.vertices, main.vertices.length);
+    indices = new Uint32Array(main.indices.length + extra.indices.length);
+    indices.set(main.indices);
+    for (let i = 0; i < extra.indices.length; i++) indices[main.indices.length + i] = extra.indices[i] + nv;
+  }
   const fmt = (x: number) => {
     const s = x.toFixed(5);
     return s.includes('.') ? s.replace(/0+$/, '').replace(/\.$/, '') : s;
@@ -210,14 +235,25 @@ export function write3MF(vertices: Float32Array, indices: Uint32Array, name = 'd
   const rels =
     '<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
     '<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>\n';
-  return zipSync(
-    {
-      '[Content_Types].xml': strToU8(contentTypes),
-      '_rels/.rels': strToU8(rels),
-      '3D/3dmodel.model': strToU8(parts.join('')),
-    },
-    { level: 6 },
-  );
+  const files: Record<string, Uint8Array> = {
+    '[Content_Types].xml': strToU8(contentTypes),
+    '_rels/.rels': strToU8(rels),
+    '3D/3dmodel.model': strToU8(parts.join('')),
+  };
+  if (extra) {
+    const n1 = main.indices.length / 3, n2 = extra.indices.length / 3;
+    const vol = (first: number, last: number, vname: string, type: string) =>
+      `  <volume firstid="${first}" lastid="${last}">\n` +
+      `   <metadata type="volume" key="name" value="${escapeXml(vname)}"/>\n` +
+      `   <metadata type="volume" key="volume_type" value="${type}"/>\n  </volume>\n`;
+    files['Metadata/Slic3r_PE_model.config'] = strToU8(
+      '<?xml version="1.0" encoding="UTF-8"?>\n<config>\n <object id="1" instances_count="1">\n' +
+        `  <metadata type="object" key="name" value="${escapeXml(name)}"/>\n` +
+        vol(0, n1 - 1, name, 'ModelPart') + vol(n1, n1 + n2 - 1, extra.name, extra.type) +
+        ' </object>\n</config>\n',
+    );
+  }
+  return zipSync(files, { level: 6 });
 }
 
 function escapeXml(s: string): string {

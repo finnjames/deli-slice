@@ -297,24 +297,26 @@ export function classifyFaces(
 
 export interface Weights {
   /**
-   * 'weighted' = normalised sum of the plain metrics and per-feature metrics. 'auto' = normalised sum of importance-weighted support, importance-
-   * weighted rough overhang, and how flat the detected thin parts lie.
+   * 'auto' = Automatic: the app ranks with DEFAULT_WEIGHTS and shows no controls. 'weighted' =
+   * Manual: the same measures with the user's weights, plus build height and per-feature
+   * terms. Both score the same way; only who picks the weights differs.
    */
   mode: 'weighted' | 'auto';
-  support: number;
-  rough: number;
+  /** Weight on build height. */
   height: number;
   /** Per feature: weight on long-axis steepness (90° − elevation). */
   featureElev: number[];
   /** Per feature: weight on the feature's support-needed area. */
   featureSupport: number[];
-  /** Auto mode weights. */
+  /** Weight on importance-weighted support-needed area. */
   autoSupport: number;
+  /** Weight on importance-weighted rough-overhang area. */
   autoRough: number;
-  /** Auto mode: weight on importance-weighted stair-stepping. */
+  /** Weight on importance-weighted stair-stepping. */
   autoStair: number;
+  /** Weight on how flat the tracked thin parts lie. */
   autoThin: number;
-  /** Auto mode: weight on the footprint shortfall, max(0, 1 − footprint / footprintMin). */
+  /** Weight on the footprint shortfall, max(0, 1 − footprint / footprintMin). */
   autoFootprint: number;
   /** Footprint (mm²) at or above which there is no penalty. */
   footprintMin: number;
@@ -322,8 +324,6 @@ export interface Weights {
 
 export const DEFAULT_WEIGHTS: Weights = {
   mode: 'auto',
-  support: 1,
-  rough: 0.5,
   height: 0,
   featureElev: [0, 0, 0],
   featureSupport: [0, 0, 0],
@@ -331,42 +331,42 @@ export const DEFAULT_WEIGHTS: Weights = {
   autoRough: 0.5,
   autoStair: 0.5,
   autoThin: 1,
-  autoFootprint: 1,
+  // Off: tree supports and the slicer's automatic support painting hold tilted prints down.
+  autoFootprint: 0,
   footprintMin: 10,
 };
 
-/** 0 when the footprint reaches the minimum, rising linearly to 1 at no flat contact. */
 /** Auto's ★: metric differences under this fraction of the metric's spread count as ties. */
 export const PARETO_TIE_STEP = 0.05;
 
+/** 0 when the footprint reaches the minimum, rising linearly to 1 at no flat contact. */
 export function footprintShortfall(footprint: number, min: number): number {
   return min > 0 ? Math.max(0, 1 - footprint / min) : 0;
 }
 
-/** Weighted score (lower is better); metrics are min-max normalised across `rows`. */
+/**
+ * Weighted score (lower is better). Area metrics and height are min-max normalised across `rows`;
+ * thin flatness and the footprint shortfall are already 0–1. Until rows carry importance-based
+ * metrics, rows score by plain support area.
+ */
 export function scores(rows: OrientationResult[], w: Weights): number[] {
   if (rows.length === 0) return [];
+  if (!rows.every((r) => r.auto)) return rows.map((r) => r.support);
   const range = (vals: number[]) => {
     const lo = Math.min(...vals), hi = Math.max(...vals);
     return (v: number) => (hi > lo ? (v - lo) / (hi - lo) : 0);
   };
-  if (w.mode === 'auto') {
-    if (!rows.every((r) => r.auto)) return rows.map((r) => r.support); // no importance yet
-    const as = range(rows.map((r) => r.auto!.support));
-    const ar = range(rows.map((r) => r.auto!.rough));
-    const at = range(rows.map((r) => r.auto!.stair));
-    // thinFlat is already 0..1 and comparable across models; don't stretch tiny differences.
-    // The shortfall is also already 0..1, against an absolute minimum area.
-    return rows.map((r) => w.autoSupport * as(r.auto!.support) + w.autoRough * ar(r.auto!.rough) + w.autoStair * at(r.auto!.stair) + w.autoThin * r.auto!.thinFlat + w.autoFootprint * footprintShortfall(r.footprint, w.footprintMin));
-  }
-  const ns = range(rows.map((r) => r.support));
-  const nr = range(rows.map((r) => r.rough));
+  const as = range(rows.map((r) => r.auto!.support));
+  const ar = range(rows.map((r) => r.auto!.rough));
+  const at = range(rows.map((r) => r.auto!.stair));
   const nh = range(rows.map((r) => r.height));
   const nf = rows[0].features.length;
   const ne = Array.from({ length: nf }, (_, k) => range(rows.map((r) => 90 - r.features[k].longElev)));
   const nfs = Array.from({ length: nf }, (_, k) => range(rows.map((r) => r.features[k].support)));
   return rows.map((r) => {
-    let s = w.support * ns(r.support) + w.rough * nr(r.rough) + w.height * nh(r.height);
+    const a = r.auto!;
+    let s = w.autoSupport * as(a.support) + w.autoRough * ar(a.rough) + w.autoStair * at(a.stair) + w.autoThin * a.thinFlat
+      + w.autoFootprint * footprintShortfall(r.footprint, w.footprintMin) + w.height * nh(r.height);
     for (let k = 0; k < nf; k++) s += (w.featureElev[k] ?? 0) * ne[k](90 - r.features[k].longElev) + (w.featureSupport[k] ?? 0) * nfs[k](r.features[k].support);
     return s;
   });
@@ -378,24 +378,41 @@ export function rank(rows: OrientationResult[], w: Weights): OrientationResult[]
 }
 
 /**
- * Pareto front. Default: minimise support and rough, maximise each feature's long-axis
- * elevation. Auto mode (when rows carry auto metrics): minimise importance-weighted support,
- * importance-weighted rough, importance-weighted stair-stepping, thin-part flatness, and footprint shortfall. Using the shortfall
- * rather than raw footprint means footprint above the minimum is not a trade-off.
+ * Pareto front. With importance-based metrics: minimise each scored measure with a nonzero
+ * weight: importance-weighted support, rough, and stair-stepping, thin-part flatness, footprint
+ * shortfall, build height, and each feature's long-axis steepness and support area. Using the
+ * shortfall rather than raw footprint means footprint above the minimum is not a trade-off.
+ * Without them (before part analysis): minimise plain support and rough, maximise each feature's
+ * long-axis elevation.
  *
- * Near-ties (Auto): Auto's continuous metrics vary smoothly with angle, so almost every row is
- * slightly better than the rest at something and the exact front is most rows. So, in score
- * order, a front row is kept only if no row already kept is within `tieStep` × the metric's
- * spread of it, or better, on every metric. The top-scoring row is always kept.
+ * Near-ties: the continuous metrics vary smoothly with angle, so almost every row is slightly
+ * better than the rest at something and the exact front is most rows. So, in score order, a
+ * front row is kept only if no row already kept is within `tieStep` × the metric's spread of it,
+ * or better, on every metric. The top-scoring row is always kept.
  */
-export function paretoFront(rows: OrientationResult[], w: Weights, tieStep = w.mode === 'auto' ? PARETO_TIE_STEP : 0): boolean[] {
-  const auto = w.mode === 'auto' && rows.length > 0 && rows.every((r) => r.auto);
-  const obj = rows.map((r) => (auto ? [r.auto!.support, r.auto!.rough, r.auto!.stair, r.auto!.thinFlat, footprintShortfall(r.footprint, w.footprintMin)] : [r.support, r.rough, ...r.features.map((f) => -f.longElev)]));
+export function paretoFront(rows: OrientationResult[], w: Weights, tieStep?: number): boolean[] {
+  const auto = rows.length > 0 && rows.every((r) => r.auto);
+  const step = tieStep ?? (auto ? PARETO_TIE_STEP : 0);
+  const obj = rows.map((r) => {
+    if (!auto) return [r.support, r.rough, ...r.features.map((f) => -f.longElev)];
+    const o: number[] = [];
+    if (w.autoSupport > 0) o.push(r.auto!.support);
+    if (w.autoRough > 0) o.push(r.auto!.rough);
+    if (w.autoStair > 0) o.push(r.auto!.stair);
+    if (w.autoThin > 0) o.push(r.auto!.thinFlat);
+    if (w.autoFootprint > 0) o.push(footprintShortfall(r.footprint, w.footprintMin));
+    if (w.height > 0) o.push(r.height);
+    r.features.forEach((f, k) => {
+      if ((w.featureElev[k] ?? 0) > 0) o.push(-f.longElev);
+      if ((w.featureSupport[k] ?? 0) > 0) o.push(f.support);
+    });
+    return o;
+  });
   const front = obj.map((a, i) =>
     !obj.some((b, j) => j !== i && b.every((x, k) => x <= a[k] + 1e-9) && b.some((x, k) => x < a[k] - 1e-9)),
   );
-  if (!auto || !(tieStep > 0)) return front;
-  const eps = obj[0].map((_, k) => tieStep * (Math.max(...obj.map((o) => o[k])) - Math.min(...obj.map((o) => o[k]))));
+  if (!auto || !(step > 0)) return front;
+  const eps = obj[0].map((_, k) => step * (Math.max(...obj.map((o) => o[k])) - Math.min(...obj.map((o) => o[k]))));
   const s = scores(rows, w);
   const order = rows.map((_, i) => i).filter((i) => front[i]).sort((a, b) => s[a] - s[b]);
   const kept: number[] = [];
